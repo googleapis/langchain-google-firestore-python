@@ -122,6 +122,22 @@ See the full `Chat Message History`_ tutorial.
 
 .. _`Chat Message History`: https://github.com/googleapis/langchain-google-firestore-python/blob/main/docs/chat_message_history.ipynb
 
+LangGraph Checkpointer Usage
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Install the optional ``langgraph`` extra to persist LangGraph thread state in Firestore:
+
+.. code-block:: console
+
+   pip install "langchain-google-firestore[langgraph]"
+
+.. code-block:: python
+
+    from langchain_google_firestore import FirestoreCheckpointSaver
+
+    checkpointer = FirestoreCheckpointSaver(collection="LangGraphCheckpoints")
+    # graph = builder.compile(checkpointer=checkpointer)
+
 Contributions
 ~~~~~~~~~~~~~
 
