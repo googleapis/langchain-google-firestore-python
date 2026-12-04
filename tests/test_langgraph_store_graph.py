@@ -25,7 +25,6 @@ from typing import Any, Dict, List, TypedDict
 import pytest
 from fake_firestore import FakeAsyncClient, FakeClient, FakeFirestore
 from langchain_core.runnables import RunnableConfig
-from langgraph.config import get_store
 from langgraph.graph import END, START, StateGraph
 from langgraph.store.base import BaseStore
 from letter_embeddings import letter_index
@@ -88,9 +87,10 @@ def test_memories_are_shared_across_threads_and_kept_apart_by_namespace() -> Non
 
 
 @pytest.mark.asyncio
-async def test_async_graph_reaches_the_store_with_get_store() -> None:
-    async def chat(state: ChatState) -> Dict[str, Any]:
-        store = get_store()
+async def test_async_graph_reaches_the_store() -> None:
+    # The store is passed to the node. `get_store()` is not used here because
+    # LangGraph cannot provide it to async nodes before Python 3.11.
+    async def chat(state: ChatState, *, store: BaseStore) -> Dict[str, Any]:
         namespace = ("memories", state["user"])
         recalled = await store.asearch(namespace, filter={"kind": "fact"})
         await store.aput(namespace, state["message"], {"kind": "fact"})
