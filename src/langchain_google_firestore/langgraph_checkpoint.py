@@ -20,7 +20,17 @@ import asyncio
 import hashlib
 import random
 from collections.abc import AsyncIterator, Iterator, Sequence
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, cast
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Dict,
+    List,
+    NamedTuple,
+    Optional,
+    Set,
+    Tuple,
+    cast,
+)
 from urllib.parse import quote
 
 from google.api_core.exceptions import AlreadyExists
@@ -39,6 +49,7 @@ from langgraph.checkpoint.base import (
     get_checkpoint_id,
     get_checkpoint_metadata,
 )
+from langgraph.checkpoint.serde import types as serde_types
 
 from .common import async_client_with_user_agent, client_with_user_agent
 from .version import __version__
@@ -56,6 +67,7 @@ CHUNKS_COLLECTION = "langgraph_chunks"
 WRITE_BATCH_SIZE = 500
 LIST_PAGE_SIZE = 20
 FILTER_SCAN_PAGE_SIZE = 100
+PRUNE_STRATEGIES = ("keep_latest", "delete")
 
 # Firestore rejects documents over 1 MiB and API requests over 10 MiB. The
 # limits below leave room for document names and the small bookkeeping fields.
@@ -65,9 +77,22 @@ _MAX_BATCH_BYTES = 8_000_000
 _MAX_ENCODED_DOC_ID_BYTES = 1000
 
 _METADATA_FIELDS = ["checkpoint_id", "metadata_type", "metadata_data"]
+_LINEAGE_FIELDS = ["thread_id", "parent_checkpoint_id", *_METADATA_FIELDS]
+_ID_FIELDS = ["checkpoint_id"]
 _DOCUMENT_ID_FIELD = "__name__"
+# Firestore accepts at most this many values in one `in` filter.
+_MAX_IN_VALUES = 30
 
-# (kind, document reference, document data); kind is "set", "create" or "delete".
+# A DeltaChannel stores its full value only every so often. In between, a
+# checkpoint records how far it is from the last full value in its metadata,
+# and LangGraph rebuilds the value from the checkpoints before it.
+_DELTA_COUNTERS_KEY = "counters_since_delta_snapshot"
+# The type of a full DeltaChannel value. Releases of langgraph-checkpoint that
+# predate DeltaChannel do not have it.
+_DeltaSnapshot: Any = getattr(serde_types, "_DeltaSnapshot", None)
+
+# (kind, document reference, document data); kind is "set", "create", "update"
+# or "delete".
 _Op = Tuple[str, Any, Optional[Dict[str, Any]]]
 # (write once, write reference, write document, [(chunk reference, chunk document)])
 _WriteEntry = Tuple[bool, Any, Dict[str, Any], List[Tuple[Any, Dict[str, Any]]]]
@@ -132,6 +157,8 @@ def _apply_ops(batch: Any, ops: Sequence[_Op]) -> None:
             batch.delete(ref)
         elif kind == "create":
             batch.create(ref, data)
+        elif kind == "update":
+            batch.update(ref, data)
         else:
             batch.set(ref, data)
 
@@ -348,6 +375,192 @@ def _build_checkpoint_tuple(
     )
 
 
+class _Head(NamedTuple):
+    """The newest checkpoint of one namespace, as `prune` needs it."""
+
+    checkpoints: Any
+    ref: Any
+    checkpoint_ns: str
+    checkpoint_id: str
+    parent_checkpoint_id: Optional[str]
+    root_checkpoint_id: Optional[str]
+    uses_delta_channel: bool
+
+
+class _RunDeletion(NamedTuple):
+    """What deleting the checkpoints of some runs does to one namespace."""
+
+    doomed: List[Any]
+    orphaned: List[Any]
+    blocked_thread: Optional[str]
+
+
+def _rebuilds_from_ancestors(metadata: CheckpointMetadata) -> bool:
+    """Whether a checkpoint needs older ones to rebuild a DeltaChannel value."""
+    return bool(cast(Dict[str, Any], metadata).get(_DELTA_COUNTERS_KEY))
+
+
+def _uses_delta_channel(checkpoint: Checkpoint, metadata: CheckpointMetadata) -> bool:
+    """Whether a checkpoint was written by a graph with a DeltaChannel."""
+    if _rebuilds_from_ancestors(metadata):
+        return True
+    if _DeltaSnapshot is None:
+        return False
+    return any(
+        isinstance(value, _DeltaSnapshot)
+        for value in checkpoint["channel_values"].values()
+    )
+
+
+def _head(
+    serde: SerializerProtocol, checkpoints: Any, snapshot: Any, payload: bytes
+) -> _Head:
+    data = snapshot.to_dict() or {}
+    checkpoint = cast(Checkpoint, serde.loads_typed((data["checkpoint_type"], payload)))
+    metadata: CheckpointMetadata = serde.loads_typed(
+        (data["metadata_type"], data["metadata_data"])
+    )
+    parents = cast(Dict[str, Any], metadata).get("parents") or {}
+    return _Head(
+        checkpoints=checkpoints,
+        ref=snapshot.reference,
+        checkpoint_ns=data["checkpoint_ns"],
+        checkpoint_id=data["checkpoint_id"],
+        parent_checkpoint_id=data.get("parent_checkpoint_id"),
+        root_checkpoint_id=parents.get(""),
+        uses_delta_channel=_uses_delta_channel(checkpoint, metadata),
+    )
+
+
+def _prune_thread_ids(thread_ids: Sequence[str], strategy: str) -> List[str]:
+    """Check the arguments of `prune` and return the thread IDs as strings."""
+    if isinstance(thread_ids, str):
+        raise TypeError("thread_ids must be a sequence of thread IDs, not a str")
+    if strategy not in PRUNE_STRATEGIES:
+        raise ValueError(f"Unknown prune strategy: {strategy!r}")
+    return [str(thread_id) for thread_id in thread_ids]
+
+
+def _refuse_delta_threads(threads: Sequence[Tuple[str, Sequence[_Head]]]) -> None:
+    delta = sorted(
+        thread_id
+        for thread_id, heads in threads
+        if any(head.uses_delta_channel for head in heads)
+    )
+    if delta:
+        raise NotImplementedError(
+            "keep_latest can't prune threads that use a DeltaChannel: "
+            + ", ".join(delta)
+        )
+
+
+def _older_checkpoints_query(head: _Head) -> Any:
+    """Query the IDs of the checkpoints stored before the head of a namespace.
+
+    A checkpoint that a run stores while its thread is pruned has a later ID,
+    so it is never among them.
+    """
+    older = FieldFilter("checkpoint_id", "<", head.checkpoint_id)
+    return head.checkpoints.where(filter=older).select(_ID_FIELDS)
+
+
+def _checkpoint_ids(snapshots: Sequence[Any]) -> Set[str]:
+    return {(snapshot.to_dict() or {})["checkpoint_id"] for snapshot in snapshots}
+
+
+def _finished_subgraph_calls(
+    heads: Sequence[_Head], pruned_root_ids: Set[str]
+) -> Set[str]:
+    """Namespaces of the subgraph calls that go away with a root checkpoint.
+
+    Each call of a subgraph has a namespace of its own, named after the task
+    that made the call (`node:task_id`), and records the root graph checkpoint
+    it started from. A subgraph compiled with `checkpointer=True` has no task
+    ID in its namespace: its state outlives a call, so it is not one of these.
+    """
+    return {
+        head.checkpoint_ns
+        for head in heads
+        if ":" in head.checkpoint_ns and head.root_checkpoint_id in pruned_root_ids
+    }
+
+
+def _run_id_list(run_ids: Sequence[str]) -> List[str]:
+    """Check the argument of `delete_for_runs` and return distinct run IDs."""
+    if isinstance(run_ids, str):
+        raise TypeError("run_ids must be a sequence of run IDs, not a str")
+    return sorted({str(run_id) for run_id in run_ids})
+
+
+def _run_queries(checkpoint_group: Any, run_ids: Sequence[str]) -> List[Any]:
+    """Queries that find the checkpoints of the given runs in any thread."""
+    return [
+        checkpoint_group.where(
+            filter=FieldFilter("run_id", "in", list(run_ids[i : i + _MAX_IN_VALUES]))
+        ).select(_ID_FIELDS)
+        for i in range(0, len(run_ids), _MAX_IN_VALUES)
+    ]
+
+
+def _add_run_checkpoint(
+    found: Dict[str, Dict[str, Any]], collection_name: str, snapshot: Any
+) -> None:
+    """Record a checkpoint found by run ID under the path of its namespace.
+
+    A collection group query reads every collection with the checkpoint
+    collection's name in the database, so a checkpoint that another saver keeps
+    under a different top-level collection is left out.
+    """
+    segments = snapshot.reference.path.split("/")
+    # {collection}/{thread}/langgraph_namespaces/{ns}/langgraph_checkpoints/{id}
+    if segments[:-5] != collection_name.split("/"):
+        return
+    checkpoint_id = (snapshot.to_dict() or {})["checkpoint_id"]
+    found.setdefault("/".join(segments[:-1]), {})[checkpoint_id] = snapshot.reference
+
+
+def _later_checkpoints_query(doomed: Dict[str, Any]) -> Any:
+    """Query the lineage of what a namespace stored after its oldest doomed ID."""
+    checkpoints = next(iter(doomed.values())).parent
+    later = FieldFilter("checkpoint_id", ">", min(doomed))
+    return checkpoints.where(filter=later).select(_LINEAGE_FIELDS)
+
+
+def _run_deletion(
+    serde: SerializerProtocol, doomed: Dict[str, Any], later: Sequence[Any]
+) -> _RunDeletion:
+    """Work out what deleting `doomed` does to the checkpoints stored after it."""
+    orphaned: List[Any] = []
+    blocked_thread: Optional[str] = None
+    for snapshot in later:
+        data = snapshot.to_dict() or {}
+        if data["checkpoint_id"] in doomed:
+            continue
+        metadata: CheckpointMetadata = serde.loads_typed(
+            (data["metadata_type"], data["metadata_data"])
+        )
+        if _rebuilds_from_ancestors(metadata):
+            blocked_thread = data["thread_id"]
+        if data.get("parent_checkpoint_id") in doomed:
+            orphaned.append(snapshot.reference)
+    return _RunDeletion(list(doomed.values()), orphaned, blocked_thread)
+
+
+def _refuse_blocked_run_deletions(deletions: Sequence[_RunDeletion]) -> None:
+    blocked = sorted(
+        {
+            deletion.blocked_thread
+            for deletion in deletions
+            if deletion.blocked_thread is not None
+        }
+    )
+    if blocked:
+        raise NotImplementedError(
+            "delete_for_runs can't delete checkpoints that a later checkpoint "
+            "rebuilds a DeltaChannel from: " + ", ".join(blocked)
+        )
+
+
 class FirestoreCheckpointSaver(BaseCheckpointSaver[str]):
     """LangGraph checkpointer backed by Google Cloud Firestore (Native mode).
 
@@ -368,8 +581,10 @@ class FirestoreCheckpointSaver(BaseCheckpointSaver[str]):
     No documents are written for threads or namespaces; they exist only as
     path segments.
 
-    `put`, `put_writes`, `get_tuple`, `list`, `delete_thread` and
-    `copy_thread` are implemented. `prune` and `delete_for_runs` are not.
+    Every `BaseCheckpointSaver` method is implemented. `prune` with
+    `"keep_latest"` refuses threads that use a `DeltaChannel`, and
+    `delete_for_runs` needs a collection group index on `run_id` in a Standard
+    edition database; see those methods.
 
     Args:
         collection: Top-level Firestore collection that holds the checkpoints.
@@ -470,9 +685,8 @@ class FirestoreCheckpointSaver(BaseCheckpointSaver[str]):
         checkpoint_id: str = checkpoint["id"]
 
         checkpoint_type, payload = self.serde.dumps_typed(checkpoint)
-        metadata_type, metadata_data = self.serde.dumps_typed(
-            get_checkpoint_metadata(config, metadata)
-        )
+        checkpoint_metadata = get_checkpoint_metadata(config, metadata)
+        metadata_type, metadata_data = self.serde.dumps_typed(checkpoint_metadata)
         if len(metadata_data) > _MAX_INLINE_BYTES:
             raise ValueError(
                 f"Checkpoint metadata is {len(metadata_data)} bytes, which does "
@@ -492,6 +706,9 @@ class FirestoreCheckpointSaver(BaseCheckpointSaver[str]):
             "metadata_type": metadata_type,
             "metadata_data": metadata_data,
         }
+        run_id = cast(Dict[str, Any], checkpoint_metadata).get("run_id")
+        if run_id is not None:
+            document["run_id"] = str(run_id)
         ops: List[_Op] = []
         if len(payload) + len(metadata_data) <= _MAX_INLINE_BYTES:
             document["checkpoint_data"] = payload
@@ -588,21 +805,25 @@ class FirestoreCheckpointSaver(BaseCheckpointSaver[str]):
             if snap.exists
         }
 
+    def _payload_sync(self, snapshot: Any) -> bytes:
+        """Read the serialized checkpoint that a checkpoint document describes."""
+        data = snapshot.to_dict() or {}
+        count = data.get("chunk_count", 0)
+        if not count:
+            return data["checkpoint_data"]
+        refs = _checkpoint_chunk_refs(snapshot.reference, count)
+        return _join_chunks(
+            refs,
+            self._fetch_chunks_sync(refs),
+            f"Checkpoint '{data['checkpoint_id']}'",
+        )
+
     def _load_tuple_sync(
         self, snapshot: Any, metadata: Optional[CheckpointMetadata] = None
     ) -> CheckpointTuple:
         data = snapshot.to_dict() or {}
         cp_ref = snapshot.reference
-        count = data.get("chunk_count", 0)
-        if count:
-            refs = _checkpoint_chunk_refs(cp_ref, count)
-            payload = _join_chunks(
-                refs,
-                self._fetch_chunks_sync(refs),
-                f"Checkpoint '{data['checkpoint_id']}'",
-            )
-        else:
-            payload = data["checkpoint_data"]
+        payload = self._payload_sync(snapshot)
 
         rows = [
             (snap.id, snap.to_dict() or {})
@@ -781,6 +1002,16 @@ class FirestoreCheckpointSaver(BaseCheckpointSaver[str]):
                 writer.add("delete", part.reference)
         writer.add("delete", cp_ref)
 
+    def _delete_namespace_sync(self, writer: _BatchWriter, checkpoints: Any) -> None:
+        """Delete every checkpoint of a namespace, stored or half-stored."""
+        for snapshot in list(_keys_only(checkpoints).stream()):
+            self._delete_checkpoint_sync(writer, snapshot.reference)
+        writer.flush()
+        # Anything still listed belongs to a checkpoint that was never
+        # committed: chunks or writes without a checkpoint document.
+        for cp_ref in list(checkpoints.list_documents()):
+            self._delete_checkpoint_sync(writer, cp_ref)
+
     def delete_thread(self, thread_id: str) -> None:
         """Delete every checkpoint and pending write of a thread."""
         thread_ref = self._thread_ref(self.client, str(thread_id))
@@ -788,14 +1019,9 @@ class FirestoreCheckpointSaver(BaseCheckpointSaver[str]):
         for ns_ref in list(
             thread_ref.collection(NAMESPACES_COLLECTION).list_documents()
         ):
-            checkpoints = ns_ref.collection(CHECKPOINTS_COLLECTION)
-            for snapshot in list(_keys_only(checkpoints).stream()):
-                self._delete_checkpoint_sync(writer, snapshot.reference)
-            writer.flush()
-            # Anything still listed belongs to a checkpoint that was never
-            # committed: chunks or writes without a checkpoint document.
-            for cp_ref in list(checkpoints.list_documents()):
-                self._delete_checkpoint_sync(writer, cp_ref)
+            self._delete_namespace_sync(
+                writer, ns_ref.collection(CHECKPOINTS_COLLECTION)
+            )
         writer.flush()
 
     def copy_thread(self, source_thread_id: str, target_thread_id: str) -> None:
@@ -829,6 +1055,148 @@ class FirestoreCheckpointSaver(BaseCheckpointSaver[str]):
                 writer.add("set", target_cp, document)
         writer.flush()
 
+    def delete_for_runs(self, run_ids: Sequence[str]) -> None:
+        """Delete the checkpoints, and their pending writes, of the given runs.
+
+        A checkpoint belongs to the run whose `run_id` is in its metadata.
+        LangGraph puts it there when the run's config carries one, as
+        `config["metadata"]["run_id"]`. A checkpoint that stays and whose parent
+        is deleted is left with no parent.
+
+        The runs are looked up in every thread at once with a collection group
+        query on `run_id`. A Standard edition database needs a single-field
+        index for it, on the `langgraph_checkpoints` collection group and the
+        `run_id` field, with collection group scope; without one the query
+        fails with `FailedPrecondition`.
+
+        Deleting a run is refused when a later checkpoint that stays rebuilds a
+        `DeltaChannel` value from older checkpoints, because some of those may
+        be the ones deleted. Nothing is deleted in that case. Deleting the
+        latest runs of a thread is never refused.
+
+        Args:
+            run_ids: The run IDs whose checkpoints should be deleted.
+
+        Raises:
+            TypeError: If `run_ids` is a single string.
+            NotImplementedError: If a checkpoint that stays may need a deleted
+                one to rebuild a `DeltaChannel`.
+        """
+        wanted = _run_id_list(run_ids)
+        found: Dict[str, Dict[str, Any]] = {}
+        group = self.client.collection_group(CHECKPOINTS_COLLECTION)
+        for query in _run_queries(group, wanted):
+            for snapshot in query.stream():
+                _add_run_checkpoint(found, self.collection_name, snapshot)
+
+        deletions = [
+            _run_deletion(
+                self.serde, doomed, list(_later_checkpoints_query(doomed).stream())
+            )
+            for doomed in found.values()
+        ]
+        _refuse_blocked_run_deletions(deletions)
+
+        writer = _BatchWriter(self.client)
+        for deletion in deletions:
+            for ref in deletion.orphaned:
+                writer.add("update", ref, {"parent_checkpoint_id": None})
+            for ref in deletion.doomed:
+                self._delete_checkpoint_sync(writer, ref)
+        writer.flush()
+
+    def _heads_sync(self, thread_id: str) -> List[_Head]:
+        """Read the newest checkpoint of every namespace of a thread."""
+        thread_ref = self._thread_ref(self.client, thread_id)
+        heads: List[_Head] = []
+        for ns_ref in list(
+            thread_ref.collection(NAMESPACES_COLLECTION).list_documents()
+        ):
+            checkpoints = ns_ref.collection(CHECKPOINTS_COLLECTION)
+            for snapshot in _checkpoint_page_query(
+                checkpoints, None, 1, False
+            ).stream():
+                payload = self._payload_sync(snapshot)
+                heads.append(_head(self.serde, checkpoints, snapshot, payload))
+        return heads
+
+    def _keep_latest_sync(self, heads: Sequence[_Head]) -> None:
+        """Delete what precedes the given heads; see `prune`."""
+        root_older: List[Any] = []
+        for head in heads:
+            if head.checkpoint_ns == "":
+                root_older = list(_older_checkpoints_query(head).stream())
+        calls = _finished_subgraph_calls(heads, _checkpoint_ids(root_older))
+
+        # Subgraph calls go first: once their root checkpoint is deleted,
+        # nothing tells a finished call from one that is still running.
+        writer = _BatchWriter(self.client)
+        for head in heads:
+            if head.checkpoint_ns in calls:
+                self._delete_namespace_sync(writer, head.checkpoints)
+        for head in heads:
+            if head.checkpoint_ns in calls:
+                continue
+            if head.parent_checkpoint_id is not None:
+                writer.add("update", head.ref, {"parent_checkpoint_id": None})
+            older = (
+                root_older
+                if head.checkpoint_ns == ""
+                else list(_older_checkpoints_query(head).stream())
+            )
+            for snapshot in older:
+                self._delete_checkpoint_sync(writer, snapshot.reference)
+        writer.flush()
+
+    def prune(
+        self,
+        thread_ids: Sequence[str],
+        *,
+        strategy: str = "keep_latest",
+    ) -> None:
+        """Prune the checkpoints of the given threads.
+
+        `"delete"` removes every checkpoint and pending write of the threads,
+        like `delete_thread`.
+
+        `"keep_latest"` keeps the latest checkpoint of each namespace, the one
+        `get_tuple` loads, with its pending writes, and deletes the checkpoints
+        stored before it. The kept checkpoint is left with no parent. The
+        namespace of a subgraph call is deleted together with the root graph
+        checkpoint the call started from; a subgraph compiled with
+        `checkpointer=True` keeps its latest checkpoint.
+
+        Only checkpoints older than the one read as latest are deleted, so a
+        run that appends to a thread while it is pruned loses nothing. Forking
+        or replaying from a checkpoint while it is deleted is not safe. A prune
+        that fails midway can be run again.
+
+        `"keep_latest"` refuses threads that use a `DeltaChannel`, because
+        LangGraph rebuilds such a channel from older checkpoints. If any of the
+        threads uses one, nothing is pruned.
+
+        Args:
+            thread_ids: The thread IDs to prune.
+            strategy: `"keep_latest"` or `"delete"`.
+
+        Raises:
+            TypeError: If `thread_ids` is a single string.
+            ValueError: If `strategy` is unknown.
+            NotImplementedError: If `strategy` is `"keep_latest"` and a thread
+                uses a `DeltaChannel`.
+        """
+        threads = _prune_thread_ids(thread_ids, strategy)
+        if strategy == "delete":
+            for thread_id in threads:
+                self.delete_thread(thread_id)
+            return
+        thread_heads = [
+            (thread_id, self._heads_sync(thread_id)) for thread_id in threads
+        ]
+        _refuse_delta_threads(thread_heads)
+        for _, heads in thread_heads:
+            self._keep_latest_sync(heads)
+
     # ------------------------------------------------------------------
     # Asynchronous helpers
     # ------------------------------------------------------------------
@@ -842,21 +1210,25 @@ class FirestoreCheckpointSaver(BaseCheckpointSaver[str]):
                 chunk_data[snap.id] = (snap.to_dict() or {})["data"]
         return chunk_data
 
+    async def _payload_async(self, snapshot: Any) -> bytes:
+        """Read the serialized checkpoint that a checkpoint document describes."""
+        data = snapshot.to_dict() or {}
+        count = data.get("chunk_count", 0)
+        if not count:
+            return data["checkpoint_data"]
+        refs = _checkpoint_chunk_refs(snapshot.reference, count)
+        return _join_chunks(
+            refs,
+            await self._fetch_chunks_async(refs),
+            f"Checkpoint '{data['checkpoint_id']}'",
+        )
+
     async def _load_tuple_async(
         self, snapshot: Any, metadata: Optional[CheckpointMetadata] = None
     ) -> CheckpointTuple:
         data = snapshot.to_dict() or {}
         cp_ref = snapshot.reference
-        count = data.get("chunk_count", 0)
-        if count:
-            refs = _checkpoint_chunk_refs(cp_ref, count)
-            payload = _join_chunks(
-                refs,
-                await self._fetch_chunks_async(refs),
-                f"Checkpoint '{data['checkpoint_id']}'",
-            )
-        else:
-            payload = data["checkpoint_data"]
+        payload = await self._payload_async(snapshot)
 
         rows = [
             (snap.id, snap.to_dict() or {})
@@ -1068,6 +1440,19 @@ class FirestoreCheckpointSaver(BaseCheckpointSaver[str]):
                 await writer.add("delete", part.reference)
         await writer.add("delete", cp_ref)
 
+    async def _delete_namespace_async(
+        self, writer: _AsyncBatchWriter, checkpoints: Any
+    ) -> None:
+        """Delete every checkpoint of a namespace, stored or half-stored."""
+        stored = [snap async for snap in _keys_only(checkpoints).stream()]
+        for snapshot in stored:
+            await self._delete_checkpoint_async(writer, snapshot.reference)
+        await writer.flush()
+        # Anything still listed belongs to a checkpoint that was never
+        # committed: chunks or writes without a checkpoint document.
+        for cp_ref in [ref async for ref in checkpoints.list_documents()]:
+            await self._delete_checkpoint_async(writer, cp_ref)
+
     async def adelete_thread(self, thread_id: str) -> None:
         """Delete every checkpoint and pending write of a thread."""
         if self._use_sync_in_thread():
@@ -1078,15 +1463,9 @@ class FirestoreCheckpointSaver(BaseCheckpointSaver[str]):
         writer = _AsyncBatchWriter(self.async_client)
         namespaces = thread_ref.collection(NAMESPACES_COLLECTION)
         for ns_ref in [ref async for ref in namespaces.list_documents()]:
-            checkpoints = ns_ref.collection(CHECKPOINTS_COLLECTION)
-            stored = [snap async for snap in _keys_only(checkpoints).stream()]
-            for snapshot in stored:
-                await self._delete_checkpoint_async(writer, snapshot.reference)
-            await writer.flush()
-            # Anything still listed belongs to a checkpoint that was never
-            # committed: chunks or writes without a checkpoint document.
-            for cp_ref in [ref async for ref in checkpoints.list_documents()]:
-                await self._delete_checkpoint_async(writer, cp_ref)
+            await self._delete_namespace_async(
+                writer, ns_ref.collection(CHECKPOINTS_COLLECTION)
+            )
         await writer.flush()
 
     async def acopy_thread(self, source_thread_id: str, target_thread_id: str) -> None:
@@ -1124,3 +1503,95 @@ class FirestoreCheckpointSaver(BaseCheckpointSaver[str]):
                 document["thread_id"] = target
                 await writer.add("set", target_cp, document)
         await writer.flush()
+
+    async def adelete_for_runs(self, run_ids: Sequence[str]) -> None:
+        """Delete the checkpoints of the given runs; see `delete_for_runs`."""
+        if self._use_sync_in_thread():
+            await asyncio.to_thread(self.delete_for_runs, run_ids)
+            return
+
+        wanted = _run_id_list(run_ids)
+        found: Dict[str, Dict[str, Any]] = {}
+        group = self.async_client.collection_group(CHECKPOINTS_COLLECTION)
+        for query in _run_queries(group, wanted):
+            async for snapshot in query.stream():
+                _add_run_checkpoint(found, self.collection_name, snapshot)
+
+        deletions: List[_RunDeletion] = []
+        for doomed in found.values():
+            later = [snap async for snap in _later_checkpoints_query(doomed).stream()]
+            deletions.append(_run_deletion(self.serde, doomed, later))
+        _refuse_blocked_run_deletions(deletions)
+
+        writer = _AsyncBatchWriter(self.async_client)
+        for deletion in deletions:
+            for ref in deletion.orphaned:
+                await writer.add("update", ref, {"parent_checkpoint_id": None})
+            for ref in deletion.doomed:
+                await self._delete_checkpoint_async(writer, ref)
+        await writer.flush()
+
+    async def _heads_async(self, thread_id: str) -> List[_Head]:
+        """Read the newest checkpoint of every namespace of a thread."""
+        thread_ref = self._thread_ref(self.async_client, thread_id)
+        namespaces = thread_ref.collection(NAMESPACES_COLLECTION)
+        heads: List[_Head] = []
+        for ns_ref in [ref async for ref in namespaces.list_documents()]:
+            checkpoints = ns_ref.collection(CHECKPOINTS_COLLECTION)
+            newest = _checkpoint_page_query(checkpoints, None, 1, False)
+            for snapshot in [snap async for snap in newest.stream()]:
+                payload = await self._payload_async(snapshot)
+                heads.append(_head(self.serde, checkpoints, snapshot, payload))
+        return heads
+
+    async def _keep_latest_async(self, heads: Sequence[_Head]) -> None:
+        """Delete what precedes the given heads; see `prune`."""
+        root_older: List[Any] = []
+        for head in heads:
+            if head.checkpoint_ns == "":
+                query = _older_checkpoints_query(head)
+                root_older = [snap async for snap in query.stream()]
+        calls = _finished_subgraph_calls(heads, _checkpoint_ids(root_older))
+
+        # Subgraph calls go first: once their root checkpoint is deleted,
+        # nothing tells a finished call from one that is still running.
+        writer = _AsyncBatchWriter(self.async_client)
+        for head in heads:
+            if head.checkpoint_ns in calls:
+                await self._delete_namespace_async(writer, head.checkpoints)
+        for head in heads:
+            if head.checkpoint_ns in calls:
+                continue
+            if head.parent_checkpoint_id is not None:
+                await writer.add("update", head.ref, {"parent_checkpoint_id": None})
+            if head.checkpoint_ns == "":
+                older = root_older
+            else:
+                query = _older_checkpoints_query(head)
+                older = [snap async for snap in query.stream()]
+            for snapshot in older:
+                await self._delete_checkpoint_async(writer, snapshot.reference)
+        await writer.flush()
+
+    async def aprune(
+        self,
+        thread_ids: Sequence[str],
+        *,
+        strategy: str = "keep_latest",
+    ) -> None:
+        """Prune the checkpoints of the given threads; see `prune`."""
+        if self._use_sync_in_thread():
+            await asyncio.to_thread(lambda: self.prune(thread_ids, strategy=strategy))
+            return
+
+        threads = _prune_thread_ids(thread_ids, strategy)
+        if strategy == "delete":
+            for thread_id in threads:
+                await self.adelete_thread(thread_id)
+            return
+        thread_heads = [
+            (thread_id, await self._heads_async(thread_id)) for thread_id in threads
+        ]
+        _refuse_delta_threads(thread_heads)
+        for _, heads in thread_heads:
+            await self._keep_latest_async(heads)

@@ -31,6 +31,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from google.api_core.exceptions import (
     AlreadyExists,
     InvalidArgument,
+    NotFound,
     ResourceExhausted,
 )
 from google.cloud import firestore  # type: ignore
@@ -42,7 +43,10 @@ MAX_REQUEST_BYTES = 10 * 1_048_576
 MAX_LIST_RESPONSE_BYTES = 4 * 1_048_576
 
 Path = Tuple[str, ...]
+# (kind, path, data); kind is "set", "create", "update" or "delete".
 _BatchOp = Tuple[str, Path, Optional[Dict[str, Any]]]
+# Firestore accepts at most this many values in one `in` filter.
+MAX_IN_VALUES = 30
 
 
 def _value_size(value: Any) -> int:
@@ -78,6 +82,8 @@ class FakeFirestore:
         self.commit_log: List[List[Path]] = []
         self.fail_commit_at: Optional[int] = None
         self.after_query_hook: Optional[Callable[[], None]] = None
+        # (collection ID, filtered fields) of every collection group query.
+        self.group_queries: List[Tuple[str, Tuple[str, ...]]] = []
         self.reset_counters()
 
     def reset_counters(self) -> None:
@@ -123,18 +129,33 @@ class FakeFirestore:
         order_by: Optional[Tuple[str, str]],
         limit: Optional[int],
         projection: Optional[List[str]],
+        group: bool = False,
     ) -> List[Tuple[Path, Dict[str, Any]]]:
+        """Run a query on one collection, or on every collection with its ID."""
         self.rpcs += 1
         depth = len(col_path)
+        for flt in filters:
+            if flt.op_string == "in" and not 0 < len(flt.value) <= MAX_IN_VALUES:
+                raise InvalidArgument(
+                    f"'in' filters take 1 to {MAX_IN_VALUES} values, "
+                    f"got {len(flt.value)}."
+                )
+        if group:
+            self.group_queries.append(
+                (col_path[-1], tuple(flt.field_path for flt in filters))
+            )
         rows = [
             (path, data)
             for path, data in self.docs.items()
-            if len(path) == depth + 1
-            and path[:depth] == col_path
+            if (
+                path[-2] == col_path[-1]
+                if group
+                else len(path) == depth + 1 and path[:depth] == col_path
+            )
             and _matches(data, filters)
         ]
         if order_by is None:
-            rows.sort(key=lambda row: row[0][-1])
+            rows.sort(key=lambda row: row[0])
         else:
             field, direction = order_by
             rows.sort(
@@ -171,6 +192,10 @@ class FakeFirestore:
         for kind, path, data in ops:
             if data is None:
                 continue
+            if kind == "update":
+                if path not in self.docs:
+                    raise NotFound(f"No document to update: {'/'.join(path)}")
+                data = {**self.docs[path], **data}
             size = document_size(path, data)
             if size > MAX_DOCUMENT_BYTES:
                 raise InvalidArgument(
@@ -192,6 +217,9 @@ class FakeFirestore:
             if data is None:
                 self.deletes[path[-2]] += 1
                 self.docs.pop(path, None)
+            elif kind == "update":
+                self.writes[path[-2]] += 1
+                self.docs[path].update(copy.deepcopy(data))
             else:
                 self.writes[path[-2]] += 1
                 self.docs[path] = copy.deepcopy(data)
@@ -204,8 +232,14 @@ def _matches(data: Dict[str, Any], filters: Sequence[Any]) -> bool:
         if flt.op_string == "<":
             if value is None or not value < flt.value:
                 return False
+        elif flt.op_string == ">":
+            if value is None or not value > flt.value:
+                return False
         elif flt.op_string == "==":
             if value != flt.value:
+                return False
+        elif flt.op_string == "in":
+            if value is None or value not in flt.value:
                 return False
         else:
             raise NotImplementedError(f"Unsupported filter operator: {flt.op_string}")
@@ -234,6 +268,7 @@ class _QueryState:
         order: Optional[Tuple[str, str]] = None,
         limit_count: Optional[int] = None,
         projection: Optional[List[str]] = None,
+        group: bool = False,
     ) -> None:
         self._store = store
         self._col_path = col_path
@@ -241,6 +276,7 @@ class _QueryState:
         self._order = order
         self._limit = limit_count
         self._projection = projection
+        self._group = group
 
     def _derive(self, **changes: Any) -> Any:
         state: Dict[str, Any] = {
@@ -248,6 +284,7 @@ class _QueryState:
             "order": self._order,
             "limit_count": self._limit,
             "projection": self._projection,
+            "group": self._group,
         }
         state.update(changes)
         return self._query_class()(self._store, self._col_path, **state)
@@ -269,7 +306,12 @@ class _QueryState:
 
     def _rows(self) -> List[Tuple[Path, Dict[str, Any]]]:
         return self._store.query(
-            self._col_path, self._filters, self._order, self._limit, self._projection
+            self._col_path,
+            self._filters,
+            self._order,
+            self._limit,
+            self._projection,
+            self._group,
         )
 
 
@@ -301,6 +343,10 @@ class FakeDocumentRef:
         self.id = path[-1]
         self.path = "/".join(path)
 
+    @property
+    def parent(self) -> FakeCollectionRef:
+        return FakeCollectionRef(self._store, self._path[:-1])
+
     def collection(self, name: str) -> FakeCollectionRef:
         return FakeCollectionRef(self._store, (*self._path, name))
 
@@ -321,6 +367,9 @@ class FakeBatch:
     def create(self, ref: Any, data: Dict[str, Any]) -> None:
         self._ops.append(("create", ref._path, data))
 
+    def update(self, ref: Any, data: Dict[str, Any]) -> None:
+        self._ops.append(("update", ref._path, data))
+
     def delete(self, ref: Any) -> None:
         self._ops.append(("delete", ref._path, None))
 
@@ -337,6 +386,9 @@ class FakeClient:
 
     def collection(self, name: str) -> FakeCollectionRef:
         return FakeCollectionRef(self.store, tuple(name.split("/")))
+
+    def collection_group(self, collection_id: str) -> FakeQuery:
+        return FakeQuery(self.store, (collection_id,), group=True)
 
     def batch(self) -> FakeBatch:
         return FakeBatch(self.store)
@@ -375,6 +427,10 @@ class FakeAsyncDocumentRef:
         self.id = path[-1]
         self.path = "/".join(path)
 
+    @property
+    def parent(self) -> FakeAsyncCollectionRef:
+        return FakeAsyncCollectionRef(self._store, self._path[:-1])
+
     def collection(self, name: str) -> FakeAsyncCollectionRef:
         return FakeAsyncCollectionRef(self._store, (*self._path, name))
 
@@ -397,6 +453,9 @@ class FakeAsyncClient:
 
     def collection(self, name: str) -> FakeAsyncCollectionRef:
         return FakeAsyncCollectionRef(self.store, tuple(name.split("/")))
+
+    def collection_group(self, collection_id: str) -> FakeAsyncQuery:
+        return FakeAsyncQuery(self.store, (collection_id,), group=True)
 
     def batch(self) -> FakeAsyncBatch:
         return FakeAsyncBatch(self.store)

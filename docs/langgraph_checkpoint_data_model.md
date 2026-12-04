@@ -2,7 +2,7 @@
 
 `FirestoreCheckpointSaver` implements LangGraph's `BaseCheckpointSaver` on
 Firestore in Native mode. This page describes the documents it writes, the
-Firestore calls behind each method, and what it does not do.
+Firestore calls behind each method, and what to know before relying on it.
 
 ## Layout
 
@@ -32,13 +32,17 @@ checkpoints of the same thread also write.
 
 | Document | Fields |
 |---|---|
-| Checkpoint: `langgraph_checkpoints/{checkpoint_id}` | `thread_id`, `checkpoint_ns`, `checkpoint_id`, `parent_checkpoint_id`, `checkpoint_type`, `checkpoint_data` (bytes, absent when chunked), `checkpoint_size`, `chunk_count`, `metadata_type`, `metadata_data` (bytes) |
+| Checkpoint: `langgraph_checkpoints/{checkpoint_id}` | `thread_id`, `checkpoint_ns`, `checkpoint_id`, `parent_checkpoint_id`, `run_id` (only when the metadata has one), `checkpoint_type`, `checkpoint_data` (bytes, absent when chunked), `checkpoint_size`, `chunk_count`, `metadata_type`, `metadata_data` (bytes) |
 | Pending write: `langgraph_writes/{id}` | `task_id`, `idx`, `channel`, `task_path`, `value_type`, `value_data` (bytes, absent when chunked), `value_size`, `chunk_count` |
 | Chunk: `langgraph_chunks/{id}` | `data` (bytes) |
 
 `checkpoint_type`, `metadata_type` and `value_type` are the type tags returned
 by the serializer (`JsonPlusSerializer` by default). The payloads are stored as
 Firestore bytes and are opaque to queries.
+
+`run_id` is a copy of `metadata["run_id"]`, kept as a field so that
+`delete_for_runs` can query it. LangGraph sets it when the run's config has
+`config["metadata"]["run_id"]`.
 
 A pending write's `idx` is its position in the task's write list. Writes to
 LangGraph's special channels use the fixed negative indexes from
@@ -101,20 +105,83 @@ nothing is ever decoded from a document ID. `thread_id` is converted with
 | `list` with `filter` | Metadata is opaque, so the filter runs on the client: a metadata-only scan of the namespace, 100 checkpoints per page, then one get per match. |
 | `delete_thread` | Lists the namespaces, then per namespace a key-only query for its checkpoints and, per checkpoint, key-only queries for its chunks and writes. Deletes are batched. |
 | `copy_thread` | Lists the namespaces, pages through each one's checkpoints, and reads each checkpoint's chunks and writes. Writes are batched, each checkpoint document after its parts. |
+| `prune` with `"keep_latest"` | Lists the namespaces and reads the latest checkpoint of each. Then, per namespace it keeps, one query for the IDs of the older checkpoints and, per checkpoint deleted, key-only queries for its chunks and writes. Deletes are batched. |
+| `prune` with `"delete"` | Same as `delete_thread`, once per thread. |
+| `delete_for_runs` | One collection group query on `run_id` per 30 run IDs. Then, per namespace that has a match, one query for the parent and metadata of the checkpoints stored after the oldest match, and per checkpoint deleted, key-only queries for its chunks and writes. Deletes are batched. |
 
-`list` and `delete_thread` without a thread ID walk every thread in the
-collection.
+`list` without a thread ID walks every thread in the collection.
+
+## Pruning and deleting runs
+
+`prune(thread_ids, strategy="keep_latest")` keeps the latest checkpoint of
+each namespace, with its pending writes, and deletes the checkpoints stored
+before it. It follows the official Postgres checkpointer:
+
+- The kept checkpoint is left with no parent.
+- Each call of a subgraph has its own namespace (`node:task_id`). That
+  namespace is deleted together with the root graph checkpoint the call
+  started from. A call that started from the latest root checkpoint may still
+  be running, for example waiting on an interrupt, so it keeps its latest
+  checkpoint. A subgraph compiled with `checkpointer=True` has no task ID in
+  its namespace and also keeps its latest checkpoint.
+- Only checkpoints older than the one read as latest are deleted, so a run
+  that appends to the thread during the prune loses nothing.
+- A thread that uses a `DeltaChannel` is refused with `NotImplementedError`,
+  and nothing is pruned for any of the threads in the call. LangGraph rebuilds
+  a `DeltaChannel` value from older checkpoints, so they cannot be dropped.
+
+`prune(thread_ids, strategy="delete")` deletes the threads.
+
+`delete_for_runs(run_ids)` deletes the checkpoints whose metadata has one of
+the run IDs, in any thread and namespace of the saver's collection, with their
+pending writes. A checkpoint that stays and whose parent is deleted is left
+with no parent. The call is refused with `NotImplementedError`, and deletes
+nothing, when a later checkpoint that stays rebuilds a `DeltaChannel` value
+from older checkpoints. Deleting the latest runs of a thread is never refused.
+
+Neither method is a transaction. One that fails part way can be run again.
 
 ## Indexes
 
-Every query is on the `checkpoint_id` field of one `langgraph_checkpoints`
-subcollection.
+Every query except the one in `delete_for_runs` is on the `checkpoint_id`
+field of one `langgraph_checkpoints` subcollection.
 
 - Standard edition: the automatic single-field index covers it. No composite
   index is needed.
 - Enterprise edition: no index is created automatically. Without an index on
   `checkpoint_id` for `langgraph_checkpoints`, finding the newest checkpoint
   scans that namespace's checkpoints.
+
+`delete_for_runs` finds checkpoints by `run_id` across all threads with a
+collection group query on `langgraph_checkpoints`.
+
+- Standard edition: this query needs a single-field index on `run_id` with
+  collection group scope, which is not created automatically. Without it the
+  query fails with `FailedPrecondition`. It can be added in the console as a
+  single-field index exemption, or with the Firebase CLI:
+
+  ```json
+  {
+    "indexes": [],
+    "fieldOverrides": [
+      {
+        "collectionGroup": "langgraph_checkpoints",
+        "fieldPath": "run_id",
+        "indexes": [
+          {"order": "ASCENDING", "queryScope": "COLLECTION"},
+          {"order": "ASCENDING", "queryScope": "COLLECTION_GROUP"}
+        ]
+      }
+    ]
+  }
+  ```
+
+- Enterprise edition: without an index the query scans every checkpoint in
+  the database.
+
+A collection group query reads every collection named
+`langgraph_checkpoints` in the database. Checkpoints that another saver keeps
+under a different `collection` are skipped on the client.
 
 The payload fields (`checkpoint_data`, `metadata_data`, `value_data`, `data`)
 are never queried, so they can be exempted from indexing.
@@ -130,10 +197,12 @@ are never queried, so they can be exempted from indexing.
 
 ## What is not implemented
 
-- `prune` and `delete_for_runs` raise `NotImplementedError`. Dropping
-  ancestor checkpoints breaks `DeltaChannel` state, which is rebuilt from the
-  pending writes of ancestors, so they need more than deleting documents.
-- There is no expiry. Checkpoints stay until `delete_thread` is called.
+- There is no expiry. Checkpoints stay until `delete_thread`, `prune` or
+  `delete_for_runs` is called.
+- `prune` with `"keep_latest"` does not support threads that use a
+  `DeltaChannel`.
+- `prune` with `"keep_latest"` and `delete_for_runs` do not remove chunks left
+  behind by a `put` that failed part way. `delete_thread` does.
 
 ## Costs to know about
 

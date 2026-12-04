@@ -21,6 +21,7 @@ through the asynchronous ones.
 from __future__ import annotations
 
 import asyncio
+import copy
 import sys
 import uuid
 from collections.abc import AsyncIterator
@@ -30,20 +31,22 @@ from unittest.mock import patch
 import pytest
 from fake_firestore import (
     MAX_DOCUMENT_BYTES,
+    MAX_IN_VALUES,
     MAX_REQUEST_BYTES,
     FakeAsyncClient,
     FakeClient,
     FakeFirestore,
     document_size,
 )
-from google.api_core.exceptions import InvalidArgument, ResourceExhausted
+from google.api_core.exceptions import InvalidArgument, NotFound, ResourceExhausted
+from google.cloud.firestore_v1.base_query import FieldFilter  # type: ignore
 from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.base import Checkpoint, CheckpointMetadata, CheckpointTuple
 from langgraph.checkpoint.conformance import (  # type: ignore[import-untyped]
     checkpointer_test,
     validate,
 )
-from langgraph.checkpoint.serde.types import ERROR
+from langgraph.checkpoint.serde.types import ERROR, _DeltaSnapshot
 
 import langchain_google_firestore
 from langchain_google_firestore import FirestoreCheckpointSaver
@@ -182,6 +185,18 @@ class _Api:
         else:
             asyncio.run(self.saver.acopy_thread(source, target))
 
+    def prune(self, thread_ids: Any, strategy: str = "keep_latest") -> None:
+        if self.mode == "sync":
+            self.saver.prune(thread_ids, strategy=strategy)
+        else:
+            asyncio.run(self.saver.aprune(thread_ids, strategy=strategy))
+
+    def delete_for_runs(self, run_ids: Any) -> None:
+        if self.mode == "sync":
+            self.saver.delete_for_runs(run_ids)
+        else:
+            asyncio.run(self.saver.adelete_for_runs(run_ids))
+
 
 @pytest.fixture(params=["sync", "async"])
 def api(request: pytest.FixtureRequest) -> _Api:
@@ -203,6 +218,39 @@ def _put_chain(api: _Api, thread_id: str, count: int) -> List[RunnableConfig]:
     return stored
 
 
+def _put_run(
+    api: _Api,
+    thread_id: str,
+    run_id: str,
+    checkpoint_ids: Sequence[str],
+    ns: str = "",
+    parent: Optional[str] = None,
+    **metadata: Any,
+) -> List[RunnableConfig]:
+    """Store the checkpoints of one run, each the parent of the next."""
+    stored: List[RunnableConfig] = []
+    for checkpoint_id in checkpoint_ids:
+        config = api.put(
+            _config(thread_id, ns, parent),
+            _checkpoint(checkpoint_id, {"n": checkpoint_id}),
+            _metadata(run_id=run_id, **metadata),
+        )
+        stored.append(config)
+        parent = checkpoint_id
+    return stored
+
+
+def _stored_checkpoints(store: FakeFirestore) -> set:
+    """Paths of the checkpoints that still have a document of any kind."""
+    return {path[:6] for path in store.docs}
+
+
+def _parent_id(item: CheckpointTuple) -> Optional[str]:
+    if item.parent_config is None:
+        return None
+    return item.parent_config["configurable"]["checkpoint_id"]
+
+
 # ---------------------------------------------------------------------------
 # LangGraph's own checkpointer conformance suite
 # ---------------------------------------------------------------------------
@@ -213,9 +261,10 @@ _IMPLEMENTED = {
     "get_tuple",
     "list",
     "delete_thread",
+    "delete_for_runs",
     "copy_thread",
+    "prune",
 }
-_NOT_IMPLEMENTED = {"prune", "delete_for_runs"}
 
 
 @checkpointer_test(name="FirestoreCheckpointSaver (async client)")
@@ -239,10 +288,7 @@ async def _assert_conformance(factory: Any) -> None:
         for name, result in report.results.items()
         if result.detected and result.passed
     }
-    assert passed >= _IMPLEMENTED
-    for name in _NOT_IMPLEMENTED:
-        result = report.results.get(name)
-        assert result is None or not result.detected
+    assert passed == _IMPLEMENTED
 
 
 @pytest.mark.asyncio
@@ -580,12 +626,323 @@ def test_copy_thread_copies_every_namespace(api: _Api) -> None:
     assert api.store.commits == 0
 
 
-def test_prune_and_delete_for_runs_are_not_implemented() -> None:
-    saver = FirestoreCheckpointSaver(client=FakeClient())  # type: ignore[arg-type]
-    with pytest.raises(NotImplementedError):
-        saver.prune(["t1"])
-    with pytest.raises(NotImplementedError):
-        saver.delete_for_runs(["run-1"])
+# ---------------------------------------------------------------------------
+# prune
+# ---------------------------------------------------------------------------
+
+
+def test_prune_keeps_only_the_latest_checkpoint_of_each_namespace(api: _Api) -> None:
+    big = b"x" * (3 * MAX_DOCUMENT_BYTES // 2)
+    chain = _put_chain(api, "t1", LIST_PAGE_SIZE + 5)
+    api.put_writes(chain[0], [("blob", big), ("n", 1)], "task-old")
+    api.put_writes(chain[-1], [("blob", big), ("n", 2)], "task-new")
+    # A subgraph with its own memory: no task ID in its namespace.
+    parent: Optional[str] = None
+    for i in range(3):
+        api.put(
+            _config("t1", "memory", parent),
+            _checkpoint(f"m-{i}", {"blob": big + bytes([i])}),
+        )
+        parent = f"m-{i}"
+    _put_chain(api, "t2", 3)
+    other_thread = {
+        path: data
+        for path, data in api.store.docs.items()
+        if path[1] == _encode_doc_id("t2")
+    }
+
+    api.prune(["t1"])
+
+    latest = f"cp-{LIST_PAGE_SIZE + 4:04d}"
+    assert _stored_checkpoints(api.store) == {
+        _cp_path("t1", "", latest),
+        _cp_path("t1", "memory", "m-2"),
+        *(_cp_path("t2", "", f"cp-{i:04d}") for i in range(3)),
+    }
+    head = api.must_get(_config("t1"))
+    assert head.checkpoint["id"] == latest
+    assert head.checkpoint["channel_values"] == {"n": LIST_PAGE_SIZE + 4}
+    assert head.parent_config is None
+    assert head.pending_writes == [("task-new", "blob", big), ("task-new", "n", 2)]
+    memory = api.must_get(_config("t1", "memory"))
+    assert memory.checkpoint["channel_values"] == {"blob": big + b"\x02"}
+    assert memory.parent_config is None
+    assert _ids(api.list(_config("t1"))) == [latest]
+    assert {
+        path: data
+        for path, data in api.store.docs.items()
+        if path[1] == _encode_doc_id("t2")
+    } == other_thread
+
+    api.store.reset_counters()
+    api.prune(["t1"])
+    assert api.store.commits == 0
+
+
+def test_prune_deletes_the_namespaces_of_finished_subgraph_calls(api: _Api) -> None:
+    _put_chain(api, "t1", 3)
+
+    def call(ns: str, root_checkpoint_id: str) -> RunnableConfig:
+        """Store two checkpoints of a subgraph call started from a root one."""
+        stored = _config()
+        parent: Optional[str] = None
+        for i in range(2):
+            stored = api.put(
+                _config("t1", ns, parent),
+                _checkpoint(f"{ns}-{i}", {"n": i}),
+                _metadata(parents={"": root_checkpoint_id}),
+            )
+            parent = f"{ns}-{i}"
+        return stored
+
+    finished = call("worker:task-a", "cp-0000")
+    api.put_writes(finished, [("n", 1)], "task-1")
+    # Writes that reached Firestore before their checkpoint did.
+    api.put_writes(_config("t1", "worker:task-a", "unsaved"), [("n", 1)], "task-1")
+    call("worker:task-a|inner:task-d", "cp-0001")
+    running = call("worker:task-b", "cp-0002")
+    api.put_writes(running, [("n", 2)], "task-2")
+    call("worker:task-c", "cp-unsaved")
+
+    api.prune(["t1"])
+
+    # The calls made from cp-0000 and cp-0001 go with those checkpoints. The
+    # call made from the latest root checkpoint may still be running, and the
+    # one whose root checkpoint is not stored may not have saved it yet: both
+    # keep their latest checkpoint.
+    assert _stored_checkpoints(api.store) == {
+        _cp_path("t1", "", "cp-0002"),
+        _cp_path("t1", "worker:task-b", "worker:task-b-1"),
+        _cp_path("t1", "worker:task-c", "worker:task-c-1"),
+    }
+    kept = api.must_get(_config("t1", "worker:task-b"))
+    assert kept.pending_writes == [("task-2", "n", 2)]
+    assert kept.parent_config is None
+
+
+def test_prune_spares_a_checkpoint_stored_while_it_runs(api: _Api) -> None:
+    _put_chain(api, "t1", 3)
+    running = FirestoreCheckpointSaver(
+        client=FakeClient(api.store)  # type: ignore[arg-type]
+    )
+
+    def append() -> None:
+        running.put(
+            _config("t1", "", "cp-0002"), _checkpoint("cp-0003", {"n": 3}), {}, {}
+        )
+
+    # Runs right after prune has read which checkpoint is the latest.
+    api.store.after_query_hook = append
+    api.prune(["t1"])
+
+    listed = api.list(_config("t1"))
+    assert _ids(listed) == ["cp-0003", "cp-0002"]
+    assert [_parent_id(item) for item in listed] == ["cp-0002", None]
+
+
+def test_prune_refuses_threads_that_use_a_delta_channel(api: _Api) -> None:
+    _put_chain(api, "plain", 3)
+    # A DeltaChannel value that LangGraph rebuilds from older checkpoints.
+    _put_chain(api, "replays", 2)
+    api.put(
+        _config("replays", "", "cp-0001"),
+        _checkpoint("cp-0002"),
+        _metadata(counters_since_delta_snapshot={"messages": (1, 1)}),
+    )
+    # A DeltaChannel value stored in full.
+    _put_chain(api, "snapshot", 2)
+    api.put(
+        _config("snapshot", "", "cp-0001"),
+        _checkpoint("cp-0002", {"messages": _DeltaSnapshot(["hi"])}),
+    )
+    before = copy.deepcopy(api.store.docs)
+
+    with pytest.raises(NotImplementedError, match="DeltaChannel: replays, snapshot"):
+        api.prune(["plain", "replays", "snapshot"])
+    assert api.store.docs == before
+
+    api.prune(["replays", "snapshot"], strategy="delete")
+    assert {path[1] for path in api.store.docs} == {_encode_doc_id("plain")}
+    assert len(api.list(_config("plain"))) == 3
+
+
+def test_prune_with_a_langgraph_that_has_no_delta_channel(api: _Api) -> None:
+    # langgraph-checkpoint releases before DeltaChannel have no snapshot type.
+    _put_chain(api, "t1", 3)
+    with patch("langchain_google_firestore.langgraph_checkpoint._DeltaSnapshot", None):
+        api.prune(["t1"])
+    assert _ids(api.list(_config("t1"))) == ["cp-0002"]
+
+
+def test_prune_delete_strategy_and_arguments(api: _Api) -> None:
+    _put_chain(api, "t1", 2)
+    _put_chain(api, "t2", 2)
+    _put_chain(api, "t3", 2)
+
+    api.store.reset_counters()
+    with pytest.raises(TypeError, match="not a str"):
+        api.prune("t1")
+    with pytest.raises(ValueError, match="Unknown prune strategy"):
+        api.prune(["t1"], strategy="keep_two")
+    api.prune([])
+    assert api.store.rpcs == 0
+    api.prune(["missing"])
+    api.prune(["missing"], strategy="delete")
+    assert api.store.commits == 0
+
+    api.prune(["t1", "t2"], strategy="delete")
+    assert _stored_checkpoints(api.store) == {
+        _cp_path("t3", "", "cp-0000"),
+        _cp_path("t3", "", "cp-0001"),
+    }
+
+
+def test_prune_can_be_run_again_after_a_failure(api: _Api) -> None:
+    chain = _put_chain(api, "t1", 40)
+    for stored in chain:
+        api.put_writes(stored, [(f"ch{i}", i) for i in range(20)], "task-1")
+
+    api.store.reset_counters()
+    api.store.fail_commit_at = 2
+    with pytest.raises(RuntimeError, match="injected commit failure"):
+        api.prune(["t1"])
+
+    # Some old checkpoints are gone, and the thread still loads.
+    assert 1 < len(api.list(_config("t1"))) < 40
+    head = api.must_get(_config("t1"))
+    assert head.checkpoint["id"] == "cp-0039"
+    assert head.pending_writes is not None and len(head.pending_writes) == 20
+
+    api.prune(["t1"])
+    assert _stored_checkpoints(api.store) == {_cp_path("t1", "", "cp-0039")}
+    assert len(api.store.docs) == 21
+
+
+# ---------------------------------------------------------------------------
+# delete_for_runs
+# ---------------------------------------------------------------------------
+
+
+def test_put_stores_the_run_id_of_a_checkpoint(api: _Api) -> None:
+    api.put(_config(), _checkpoint("cp-1"), _metadata(run_id="run-1"))
+    from_config = _config()
+    from_config["metadata"] = {"run_id": "run-2"}
+    api.put(from_config, _checkpoint("cp-2"))
+    api.put(_config(), _checkpoint("cp-3"))
+
+    docs = api.store.docs
+    assert docs[_cp_path("t1", "", "cp-1")]["run_id"] == "run-1"
+    assert docs[_cp_path("t1", "", "cp-2")]["run_id"] == "run-2"
+    assert "run_id" not in docs[_cp_path("t1", "", "cp-3")]
+    assert api.must_get(_config("t1", "", "cp-2")).metadata["run_id"] == "run-2"
+
+
+def test_delete_for_runs_deletes_the_checkpoints_of_those_runs(api: _Api) -> None:
+    big = b"x" * (3 * MAX_DOCUMENT_BYTES // 2)
+    _put_run(api, "t1", "run-a", ["cp-1", "cp-2"])
+    middle = _put_run(api, "t1", "run-b", ["cp-3", "cp-4"], parent="cp-2")
+    api.put_writes(middle[0], [("blob", big), ("n", 1)], "task-1")
+    _put_run(api, "t1", "run-c", ["cp-5", "cp-6"], parent="cp-4")
+    _put_run(api, "t1", "run-b", ["sub-1"], ns="worker:task-1")
+    _put_run(api, "t2", "run-b", ["cp-1"])
+    _put_run(api, "t2", "run-d", ["cp-2"], parent="cp-1")
+    api.put(_config("t3"), _checkpoint("cp-1"))
+
+    api.delete_for_runs(["run-b"])
+
+    assert _stored_checkpoints(api.store) == {
+        _cp_path("t1", "", "cp-1"),
+        _cp_path("t1", "", "cp-2"),
+        _cp_path("t1", "", "cp-5"),
+        _cp_path("t1", "", "cp-6"),
+        _cp_path("t2", "", "cp-2"),
+        _cp_path("t3", "", "cp-1"),
+    }
+    listed = api.list(_config("t1"))
+    assert _ids(listed) == ["cp-6", "cp-5", "cp-2", "cp-1"]
+    # cp-5 lost its parent cp-4; the other links are untouched.
+    assert [_parent_id(item) for item in listed] == ["cp-5", None, "cp-1", None]
+    assert _parent_id(api.must_get(_config("t2"))) is None
+    assert api.must_get(_config("t1")).checkpoint["channel_values"] == {"n": "cp-6"}
+
+
+def test_delete_for_runs_queries_only_by_run_id(api: _Api) -> None:
+    run_ids = [f"run-{i:03d}" for i in range(2 * MAX_IN_VALUES + 5)]
+    for i, run_id in enumerate(run_ids):
+        _put_run(api, f"t{i % 7}", run_id, [f"cp-{i:03d}"])
+    _put_run(api, "t0", "run-keep", ["cp-keep"])
+
+    api.delete_for_runs(run_ids + run_ids[:3])
+
+    assert _stored_checkpoints(api.store) == {_cp_path("t0", "", "cp-keep")}
+    # One index, on the run_id field of the checkpoint collection group, is
+    # enough for every query that is not confined to one namespace.
+    assert api.store.group_queries == [(CHECKPOINTS_COLLECTION, ("run_id",))] * 3
+
+
+def test_delete_for_runs_leaves_other_collections_alone(api: _Api) -> None:
+    _put_run(api, "t1", "run-a", ["cp-1"])
+    # Checkpoint collections of other savers in the same database, one of them
+    # nested under this saver's collection.
+    for collection in ("Other", f"{DEFAULT_COLLECTION}/tenant/Nested"):
+        other = FirestoreCheckpointSaver(
+            collection=collection, client=FakeClient(api.store)  # type: ignore[arg-type]
+        )
+        other.put(_config(), _checkpoint("cp-1"), _metadata(run_id="run-a"), {})
+
+    api.delete_for_runs(["run-a"])
+
+    # Only the checkpoint documents of the other two collections are left.
+    assert sorted(path[:-5] for path in api.store.docs) == [
+        (DEFAULT_COLLECTION, "tenant", "Nested"),
+        ("Other",),
+    ]
+
+
+def test_delete_for_runs_refuses_to_break_a_delta_channel(api: _Api) -> None:
+    counters = {"messages": (2, 2)}
+    _put_run(api, "t1", "run-a", ["cp-1", "cp-2"])
+    # Rebuilds a DeltaChannel value from the checkpoints before it.
+    _put_run(
+        api,
+        "t1",
+        "run-b",
+        ["cp-3"],
+        parent="cp-2",
+        counters_since_delta_snapshot=counters,
+    )
+    # Holds its DeltaChannel value in full, so it needs no older checkpoint.
+    _put_run(api, "t2", "run-a", ["cp-1"])
+    api.put(
+        _config("t2", "", "cp-1"),
+        _checkpoint("cp-2", {"messages": _DeltaSnapshot(["hi"])}),
+        _metadata(run_id="run-c"),
+    )
+    before = copy.deepcopy(api.store.docs)
+
+    with pytest.raises(NotImplementedError, match="DeltaChannel from: t1"):
+        api.delete_for_runs(["run-a"])
+    assert api.store.docs == before
+
+    # The latest run of a thread can always be deleted.
+    api.delete_for_runs(["run-b"])
+    assert _ids(api.list(_config("t1"))) == ["cp-2", "cp-1"]
+    api.delete_for_runs(["run-a"])
+    assert _stored_checkpoints(api.store) == {_cp_path("t2", "", "cp-2")}
+    assert _parent_id(api.must_get(_config("t2"))) is None
+
+
+def test_delete_for_runs_arguments(api: _Api) -> None:
+    _put_run(api, "t1", "run-a", ["cp-1"])
+
+    api.store.reset_counters()
+    with pytest.raises(TypeError, match="not a str"):
+        api.delete_for_runs("run-a")
+    api.delete_for_runs([])
+    assert api.store.rpcs == 0
+    api.delete_for_runs(["run-unknown"])
+    assert api.store.commits == 0
+    assert _stored_checkpoints(api.store) == {_cp_path("t1", "", "cp-1")}
 
 
 # ---------------------------------------------------------------------------
@@ -728,6 +1085,20 @@ def test_fake_enforces_firestore_size_limits() -> None:
     with pytest.raises(ResourceExhausted, match="larger than max"):
         list(client.collection("c").list_documents())
     assert len(list(client.collection("c").select(["__name__"]).stream())) == 5
+
+
+def test_fake_enforces_firestore_write_and_query_rules() -> None:
+    client = FakeClient()
+
+    batch = client.batch()
+    batch.update(client.collection("c").document("missing"), {"n": 1})
+    with pytest.raises(NotFound, match="No document to update"):
+        batch.commit()
+    assert not client.store.docs
+
+    too_many = FieldFilter("n", "in", list(range(MAX_IN_VALUES + 1)))
+    with pytest.raises(InvalidArgument, match="'in' filters"):
+        list(client.collection_group("c").where(filter=too_many).stream())
 
 
 # ---------------------------------------------------------------------------

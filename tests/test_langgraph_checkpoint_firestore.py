@@ -17,6 +17,10 @@
 These tests use the real Firestore client, either against a database (with
 application default credentials) or against the emulator (with
 FIRESTORE_EMULATOR_HOST set). They are skipped when neither is available.
+
+Against a Standard edition database, the tests that delete runs need the
+collection group index that `FirestoreCheckpointSaver.delete_for_runs`
+describes. The emulator needs no index.
 """
 
 from __future__ import annotations
@@ -68,6 +72,11 @@ class AskState(TypedDict):
     log: Annotated[list, lambda left, right: left + right]
 
 
+class QuestionState(TypedDict):
+    question: str
+    answer: str
+
+
 def _checkpoint(cp_id: str, values: Optional[Dict[str, Any]] = None) -> Checkpoint:
     values = values or {}
     return {
@@ -81,12 +90,19 @@ def _checkpoint(cp_id: str, values: Optional[Dict[str, Any]] = None) -> Checkpoi
     }
 
 
-def _metadata() -> CheckpointMetadata:
-    return {"source": "loop", "step": 0, "parents": {}}
+def _metadata(**extra: Any) -> CheckpointMetadata:
+    metadata: Dict[str, Any] = {"source": "loop", "step": 0, "parents": {}}
+    metadata.update(extra)
+    return metadata  # type: ignore[return-value]
 
 
-def _config(thread_id: str, ns: str = "") -> RunnableConfig:
-    return {"configurable": {"thread_id": thread_id, "checkpoint_ns": ns}}
+def _config(
+    thread_id: str, ns: str = "", checkpoint_id: Optional[str] = None
+) -> RunnableConfig:
+    configurable: Dict[str, Any] = {"thread_id": thread_id, "checkpoint_ns": ns}
+    if checkpoint_id is not None:
+        configurable["checkpoint_id"] = checkpoint_id
+    return {"configurable": configurable}
 
 
 @pytest.fixture
@@ -101,7 +117,21 @@ async def _assert_conformance(factory: Any) -> None:
     report = await validate(factory)
     assert report.passed_all_base(), report.results
     assert report.passed_all(), report.results
-    assert report.results["copy_thread"].passed
+    passed = {
+        name
+        for name, result in report.results.items()
+        if result.detected and result.passed
+    }
+    assert passed == {
+        "put",
+        "put_writes",
+        "get_tuple",
+        "list",
+        "delete_thread",
+        "delete_for_runs",
+        "copy_thread",
+        "prune",
+    }
 
 
 @pytest.mark.asyncio
@@ -224,3 +254,78 @@ def test_graph_interrupt_and_resume(collection: str) -> None:
     assert resumed["answer"] == "bob"
     assert resumed["log"] == ["start", "asked"]
     assert len(list(graph.get_state_history(config))) >= 2
+
+
+def test_delete_for_runs_and_prune_stay_inside_their_collection(
+    collection: str,
+) -> None:
+    client = firestore.Client()
+    saver = FirestoreCheckpointSaver(collection=collection, client=client)
+    # A second saver in the same database, with the same thread and run IDs.
+    nested = FirestoreCheckpointSaver(
+        collection=f"{collection}/tenant/Nested", client=client
+    )
+    thread_id = uuid.uuid4().hex
+    runs = {name: f"{thread_id}-{name}" for name in ("a", "b", "c")}
+    for target in (saver, nested):
+        parent: Optional[str] = None
+        for checkpoint_id, run in (("cp-1", "a"), ("cp-2", "b"), ("cp-3", "c")):
+            stored = target.put(
+                _config(thread_id, "", parent),
+                _checkpoint(checkpoint_id, {"n": checkpoint_id}),
+                _metadata(run_id=runs[run]),
+                {},
+            )
+            target.put_writes(stored, [("n", 1)], "task-1")
+            parent = checkpoint_id
+
+    def ids(target: FirestoreCheckpointSaver) -> list:
+        return [item.checkpoint["id"] for item in target.list(_config(thread_id))]
+
+    saver.delete_for_runs([runs["b"]])
+    assert ids(saver) == ["cp-3", "cp-1"]
+    latest = saver.get_tuple(_config(thread_id))
+    assert latest is not None
+    assert latest.parent_config is None
+    assert ids(nested) == ["cp-3", "cp-2", "cp-1"]
+
+    saver.prune([thread_id])
+    assert ids(saver) == ["cp-3"]
+    latest = saver.get_tuple(_config(thread_id))
+    assert latest is not None
+    assert latest.checkpoint["channel_values"] == {"n": "cp-3"}
+    assert latest.pending_writes == [("task-1", "n", 1)]
+    assert ids(nested) == ["cp-3", "cp-2", "cp-1"]
+
+
+def test_prune_keeps_a_subgraph_call_that_waits_for_input(collection: str) -> None:
+    def ask(state: QuestionState) -> Dict[str, Any]:
+        return {"answer": interrupt({"question": state["question"]})}
+
+    child = StateGraph(QuestionState)
+    child.add_node("ask", ask)
+    child.add_edge(START, "ask")
+    child.add_edge("ask", END)
+    parent = StateGraph(QuestionState)
+    parent.add_node("child", child.compile())
+    parent.add_edge(START, "child")
+    parent.add_edge("child", END)
+    saver = FirestoreCheckpointSaver(collection=collection, client=firestore.Client())
+    graph: Any = parent.compile(checkpointer=saver)
+    thread_id = uuid.uuid4().hex
+    config: RunnableConfig = {"configurable": {"thread_id": thread_id}}
+
+    graph.invoke({"question": "first?"}, config)
+    assert graph.invoke(Command(resume="one"), config)["answer"] == "one"
+    assert "__interrupt__" in graph.invoke({"question": "name?"}, config)
+    before = list(saver.list(config))
+    assert len({item.config["configurable"]["checkpoint_ns"] for item in before}) == 3
+
+    saver.prune([thread_id])
+
+    # One checkpoint for the parent graph and one for the paused call.
+    after = list(saver.list(config))
+    assert len(after) == 2
+    assert len({item.config["configurable"]["checkpoint_ns"] for item in after}) == 2
+    resumed = graph.invoke(Command(resume="bob"), config)
+    assert resumed == {"question": "name?", "answer": "bob"}
