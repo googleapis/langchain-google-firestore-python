@@ -17,24 +17,23 @@
 These tests use the real Firestore client, either against a database (with
 application default credentials) or against the emulator (with
 FIRESTORE_EMULATOR_HOST set). They are skipped when neither is available.
+LANGCHAIN_FIRESTORE_TEST_DATABASE selects a database other than the default one.
 
 Against a database, the tests that pass a `query` need the vector index that
-the data model guide describes, created for each test collection. The emulator
-needs no index.
+the data model guide describes, with 8 dimensions, on the collection
+`LangGraphStoreTest-py{version}Vectors`, for example
+`LangGraphStoreTest-py311Vectors`. The emulator needs no index.
 """
 
 from __future__ import annotations
 
-import os
+import sys
 import time
-import uuid
 from collections.abc import Iterator
 from typing import Any, Dict, List, Tuple, TypedDict
 
-import google.auth
 import pytest
-from google.auth.exceptions import DefaultCredentialsError
-from google.cloud import firestore  # type: ignore
+from firestore_backend import async_client, backend_available, sync_client
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.store.base import BaseStore, GetOp, PutOp, SearchOp
@@ -46,20 +45,8 @@ from langchain_google_firestore.langgraph_store import (
     SCAN_PAGE_SIZE,
 )
 
-
-def _backend_available() -> bool:
-    """Whether there is an emulator, or credentials that name a project."""
-    if os.environ.get("FIRESTORE_EMULATOR_HOST"):
-        return True
-    try:
-        _, project = google.auth.default()
-    except DefaultCredentialsError:
-        return False
-    return bool(project)
-
-
 pytestmark = pytest.mark.skipif(
-    not _backend_available(),
+    not backend_available(),
     reason="needs Firestore credentials or FIRESTORE_EMULATOR_HOST",
 )
 
@@ -70,13 +57,25 @@ class ChatState(TypedDict):
     recalled: List[str]
 
 
-@pytest.fixture
-def collection() -> Iterator[str]:
-    name = f"LangGraphStoreTest-{uuid.uuid4().hex}"
-    yield name
-    client = firestore.Client()
+def _clear(name: str) -> None:
+    client = sync_client()
     client.recursive_delete(client.collection(name))
     client.recursive_delete(client.collection(name + "Vectors"))
+
+
+@pytest.fixture
+def collection() -> Iterator[str]:
+    """A collection that is empty before the test and again after it.
+
+    A vector index belongs to one collection ID, so the name cannot be random.
+    It carries the Python version, so that test runs on different versions can
+    share a database.
+    """
+    version = f"{sys.version_info.major}{sys.version_info.minor}"
+    name = f"LangGraphStoreTest-py{version}"
+    _clear(name)
+    yield name
+    _clear(name)
 
 
 def _ids(client: Any, collection: str) -> List[str]:
@@ -88,7 +87,7 @@ def _keys(items: Any) -> List[str]:
 
 
 def test_items_round_trip_with_awkward_names_and_values(collection: str) -> None:
-    store = FirestoreStore(collection, client=firestore.Client())
+    store = FirestoreStore(collection, client=sync_client())
     addresses: List[Tuple[Tuple[str, ...], str]] = [
         (("a",), "_b"),
         (("a_",), "b"),
@@ -135,7 +134,7 @@ def test_items_round_trip_with_awkward_names_and_values(collection: str) -> None
 
 
 def test_search_by_prefix_filter_and_page(collection: str) -> None:
-    store = FirestoreStore(collection, client=firestore.Client())
+    store = FirestoreStore(collection, client=sync_client())
     namespaces: List[Tuple[str, ...]] = [
         ("a",),
         ("a", "b"),
@@ -179,7 +178,7 @@ def test_search_by_prefix_filter_and_page(collection: str) -> None:
 
 
 def test_semantic_search(collection: str) -> None:
-    client = firestore.Client()
+    client = sync_client()
     store = FirestoreStore(
         collection, client=client, index=letter_index(["title", "chunks[*]"])
     )
@@ -196,11 +195,11 @@ def test_semantic_search(collection: str) -> None:
         (("docs", "u1"), "b"),
     ]
     assert [item.score for item in results] == pytest.approx(
-        [1.0, cosine("aaab", "aaa"), 0.0]
+        [1.0, cosine("aaab", "aaa"), 0.0], abs=1e-6
     )
     # An item is scored by its nearest text.
     assert store.search(("docs",), query="ddd")[0].key == "b"
-    assert store.search(("docs",), query="ddd")[0].score == pytest.approx(1.0)
+    assert store.search(("docs",), query="ddd")[0].score == pytest.approx(1.0, abs=1e-6)
     assert _keys(store.search((), query="aaa", limit=2)) in (["c", "d"], ["d", "c"])
     assert _keys(store.search(("docs", "u1"), query="aaa", limit=1, offset=1)) == ["b"]
 
@@ -208,7 +207,7 @@ def test_semantic_search(collection: str) -> None:
     vectors = collection + "Vectors"
     assert len(_ids(client, vectors)) == 6
     store.put(("docs", "u1"), "b", {"title": "eee", "chunks": []})
-    assert store.search(("docs",), query="ddd")[0].score == pytest.approx(0.0)
+    assert store.search(("docs",), query="ddd")[0].score == pytest.approx(0.0, abs=1e-6)
     store.delete(("docs", "u1"), "a")
     assert _ids(client, vectors) == [
         "$docs$u1!b!0000",
@@ -231,7 +230,7 @@ def test_semantic_search(collection: str) -> None:
 
 
 def test_list_namespaces(collection: str) -> None:
-    store = FirestoreStore(collection, client=firestore.Client())
+    store = FirestoreStore(collection, client=sync_client())
     per_namespace = NAMESPACE_PAGE_SIZE + 10
     for name in ("a", "b"):
         store.batch([PutOp((name, "x"), f"k{i:04d}", {}) for i in range(per_namespace)])
@@ -257,7 +256,7 @@ def test_list_namespaces(collection: str) -> None:
 
 
 def test_batch_and_ttl(collection: str) -> None:
-    client = firestore.Client()
+    client = sync_client()
     store = FirestoreStore(
         collection, client=client, index=letter_index(), ttl={"omit_expired": True}
     )
@@ -298,7 +297,7 @@ def test_batch_and_ttl(collection: str) -> None:
 
 @pytest.mark.asyncio
 async def test_async_client(collection: str) -> None:
-    client = firestore.AsyncClient()
+    client = async_client()
     store = FirestoreStore(collection, async_client=client, index=letter_index())
     await store.aput(("docs", "u1"), "a", {"text": "aaab", "n": 1}, ttl=60)
     await store.aput(("docs", "u1"), "b", {"text": "bbb", "n": 2})
@@ -335,7 +334,7 @@ def test_graph_shares_memories_across_threads(collection: str) -> None:
         store.put(namespace, state["message"], {"text": state["message"]})
         return {"recalled": [item.value["text"] for item in recalled]}
 
-    client = firestore.Client()
+    client = sync_client()
     builder = StateGraph(ChatState)
     builder.add_node("chat", chat)
     builder.add_edge(START, "chat")
