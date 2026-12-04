@@ -37,7 +37,7 @@ from typing import (
 )
 from urllib.parse import quote
 
-from google.api_core.exceptions import NotFound
+from google.api_core.exceptions import NotFound, ResourceExhausted
 from google.cloud import firestore  # type: ignore
 from google.cloud.firestore_v1.base_query import FieldFilter  # type: ignore
 from google.cloud.firestore_v1.base_vector_query import (  # type: ignore
@@ -117,6 +117,13 @@ _RANGE_OPERATORS: Dict[str, Callable[[Any, Any], bool]] = {
     "$lte": operator.le,
 }
 _OPERATORS = {"$eq", "$ne", *_RANGE_OPERATORS}
+
+# The errors that mean an `update` found no document. Firestore answers
+# NOT_FOUND. A rejected write does not always arrive as its own error, though:
+# against a real database the call for one has been seen to end as
+# RESOURCE_EXHAUSTED with Firestore's code only in its status details, and
+# google-api-core then raises ValueError because the two codes disagree.
+_UPDATE_REJECTED = (NotFound, ResourceExhausted, ValueError)
 
 # (kind, document reference, document data); kind is "set", "update" or "delete".
 _WriteOp = Tuple[str, Any, Optional[Dict[str, Any]]]
@@ -1016,7 +1023,7 @@ class FirestoreStore(BaseStore):
                     writer.add(kind, ref, data)
             writer.flush()
             return
-        except NotFound:
+        except _UPDATE_REJECTED:
             pass
         # An item or one of its vectors was deleted since it was read. Refresh
         # the others one item at a time.
@@ -1026,7 +1033,7 @@ class FirestoreStore(BaseStore):
                 for kind, ref, data in group:
                     writer.add(kind, ref, data)
                 writer.flush()
-            except NotFound:
+            except _UPDATE_REJECTED:
                 continue
 
     def _put_sync(
@@ -1220,7 +1227,7 @@ class FirestoreStore(BaseStore):
                     await writer.aadd(kind, ref, data)
             await writer.aflush()
             return
-        except NotFound:
+        except _UPDATE_REJECTED:
             pass
         for group in groups:
             writer = _AsyncWriter(self.async_client)
@@ -1228,7 +1235,7 @@ class FirestoreStore(BaseStore):
                 for kind, ref, data in group:
                     await writer.aadd(kind, ref, data)
                 await writer.aflush()
-            except NotFound:
+            except _UPDATE_REJECTED:
                 continue
 
     async def _put_async(

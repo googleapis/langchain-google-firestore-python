@@ -1057,13 +1057,16 @@ def test_refresh_on_read_can_be_turned_off_for_the_store(
     assert _expiry(api, "$n!a") == clock.now + timedelta(minutes=10)
 
 
+@pytest.mark.parametrize("shape", [None, "status_mismatch", "resource_exhausted"])
 def test_refreshing_survives_an_item_deleted_since_it_was_read(
-    new_store: Callable[..., _Api], clock: _Clock
+    new_store: Callable[..., _Api], clock: _Clock, shape: Optional[str]
 ) -> None:
     api = new_store()
     api.put(("n",), "a", {}, ttl=10)
     api.put(("n",), "b", {}, ttl=10)
     clock.advance(minutes=5)
+    # A real database does not always report a rejected update as NotFound.
+    api.backend.precondition_error_shape = shape
 
     def delete_a() -> None:
         del api.backend.docs[(DEFAULT_COLLECTION, "$n!a")]
