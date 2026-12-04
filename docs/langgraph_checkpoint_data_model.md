@@ -1,63 +1,75 @@
-# LangGraph Checkpointer Resource Model in Firestore
+# How `FirestoreCheckpointSaver` stores LangGraph checkpoints
 
-This document explains how `FirestoreCheckpointSaver` maps LangGraph's
-`BaseCheckpointSaver` concepts onto Google Cloud Firestore (Native mode)
-collections, documents, fields, and queries.
+`FirestoreCheckpointSaver` implements LangGraph's `BaseCheckpointSaver` on
+Firestore in Native mode. This page describes the documents it writes, the
+Firestore calls behind each method, and what it does not do.
 
-## 1. Firestore Resource Hierarchy
-
-Every checkpoint artifact lives under a single configurable top-level collection
-(default: `LangGraphCheckpoints`):
+## Layout
 
 ```text
-projects/{project}/databases/{database}/documents/
-└── {collection}/                                   # Default: "LangGraphCheckpoints"
-    └── {encoded_thread_id}/                        # Thread document
-        └── namespaces/
-            └── {encoded_checkpoint_ns}/            # Namespace document ("" -> "id_")
-                ├── blobs/
-                │   └── {encoded_channel_version}   # Channel state value blob
-                └── checkpoints/
-                    └── {encoded_checkpoint_id}/    # Checkpoint skeleton + metadata
-                        └── writes/
-                            └── {encoded_task_idx}  # Pending write from a task
+{collection}/                                   default: LangGraphCheckpoints
+  {thread}/                                     path segment only, no document
+    langgraph_namespaces/
+      {checkpoint_ns}/                          path segment only, no document
+        langgraph_checkpoints/
+          {checkpoint_id}                       one document per checkpoint
+            langgraph_writes/
+              {task_id and index}               one document per pending write
+            langgraph_chunks/
+              {chunk}                           only for values over ~900 KB
 ```
 
-### Why this 4-level hierarchy?
+Each checkpoint is self-contained. Its document holds the whole serialized
+checkpoint, channel values included, and no document is shared between
+checkpoints. Deleting or copying a checkpoint only touches its own subtree.
 
-- **Thread isolation without cross-thread scans**: All namespaces, checkpoints,
-  blobs, and writes for a thread sit under `{collection}/{encoded_thread_id}`.
-  `delete_thread`, `copy_thread`, and `prune` touch only that thread's subtree
-  without scanning other threads or risking `{thread_id}_{ns}` prefix
-  collisions.
-- **Zero manual indexes**: Every query runs within a single subcollection on a
-  single field (`checkpoint_id` or `run_id`), so Firestore's automatic
-  single-field indexes cover all reads out of the box.
-- **Incremental channel blobs**: `channel_values` are decoupled from checkpoint
-  documents into `blobs/` keyed by `(channel, version)`. Updating one channel in
-  a super-step writes only that channel's blob instead of rewriting unchanged
-  channels.
+Threads and namespaces are not stored as documents. They are path segments,
+and Firestore lists a parent that only has subcollections as a missing
+document. A checkpoint write therefore never touches a document that other
+checkpoints of the same thread also write.
 
----
+## Documents
 
-## 2. LangGraph-to-Firestore Mapping
+| Document | Fields |
+|---|---|
+| Checkpoint: `langgraph_checkpoints/{checkpoint_id}` | `thread_id`, `checkpoint_ns`, `checkpoint_id`, `parent_checkpoint_id`, `checkpoint_type`, `checkpoint_data` (bytes, absent when chunked), `checkpoint_size`, `chunk_count`, `metadata_type`, `metadata_data` (bytes) |
+| Pending write: `langgraph_writes/{id}` | `task_id`, `idx`, `channel`, `task_path`, `value_type`, `value_data` (bytes, absent when chunked), `value_size`, `chunk_count` |
+| Chunk: `langgraph_chunks/{id}` | `data` (bytes) |
 
-| LangGraph Concept | Firestore Path | Stored Fields | Notes |
-|---|---|---|---|
-| **Thread** (`thread_id`) | `{collection}/{encoded_thread_id}` | `thread_id: str` | Materialized with `merge=True` so threads appear in console and `list_documents()`. |
-| **Namespace** (`checkpoint_ns`) | `.../namespaces/{encoded_checkpoint_ns}` | `thread_id: str`<br>`checkpoint_ns: str` | Root graph uses `""` (encoded as `id_`); subgraphs use paths like `"child:1"`. |
-| **Checkpoint** (`Checkpoint` + `CheckpointMetadata`) | `.../checkpoints/{encoded_checkpoint_id}` | `thread_id: str`<br>`checkpoint_ns: str`<br>`checkpoint_id: str`<br>`parent_checkpoint_id: str \| None`<br>`checkpoint_type: str`<br>`checkpoint_data: bytes`<br>`metadata_type: str`<br>`metadata_data: bytes`<br>`run_id: str \| None` | `checkpoint_data` stores the serialized checkpoint **without** `channel_values` (stored as native Firestore `Bytes`, no base64 overhead). `run_id` is promoted to a top-level field for `delete_for_runs`. |
-| **Channel Blob** (`channel_values[ch]` at `channel_versions[ch]`) | `.../blobs/{encoded_channel_version}` | `channel: str`<br>`version: str`<br>`type: str`<br>`data: bytes` | Written only for channels listed in `new_versions`. Missing channel values store `type="empty", data=b""` and are omitted on read. |
-| **Pending Write** (`put_writes`) | `.../checkpoints/{encoded_checkpoint_id}/writes/{encoded_task_idx}` | `task_id: str`<br>`idx: int`<br>`channel: str`<br>`task_path: str`<br>`value_type: str`<br>`value_data: bytes` | Special channels use negative indices from `WRITES_IDX_MAP` (`ERROR=-1`, `SCHEDULED=-2`, `INTERRUPT=-3`, `RESUME=-4`). On read, sorted by `(task_path, task_id, idx)` (`writes_sort_key`). |
+`checkpoint_type`, `metadata_type` and `value_type` are the type tags returned
+by the serializer (`JsonPlusSerializer` by default). The payloads are stored as
+Firestore bytes and are opaque to queries.
 
----
+A pending write's `idx` is its position in the task's write list. Writes to
+LangGraph's special channels use the fixed negative indexes from
+`WRITES_IDX_MAP`. Pending writes are returned ordered by
+`(task_path, task_id, idx)`.
 
-## 3. Document ID Encoding
+## Values larger than one document
 
-Firestore document IDs cannot be empty, cannot contain `/`, cannot be `.` or
-`..`, cannot match `^__.*__$`, and cannot exceed 1,500 bytes. Because LangGraph
-identifiers (`thread_id`, `checkpoint_ns`, channel names, task IDs) can contain
-arbitrary strings, all dynamic document IDs are encoded deterministically:
+Firestore limits a document to 1 MiB. When a serialized checkpoint (together
+with its metadata) or a pending write value is larger than 900,000 bytes, the
+bytes are split into `langgraph_chunks` documents of at most 900,000 bytes:
+
+- checkpoint payload: `cp_000000`, `cp_000001`, ...
+- pending write value: `{write document id}_000000`, ...
+
+`chunk_count` on the owning document says how many chunks to read. A missing
+chunk raises `RuntimeError` on read instead of returning partial state.
+
+Writes are sent in batches of at most 500 documents and about 8 MB, in order,
+and the checkpoint document is always the last one. A checkpoint that needs
+several batches is not visible until the last batch commits. If a `put` fails
+part way, the chunks already written stay behind without a checkpoint
+document; `delete_thread` removes them.
+
+Checkpoint metadata is not chunked. Metadata over 900,000 bytes is rejected
+with `ValueError`.
+
+## Document IDs
+
+Thread IDs, namespaces, checkpoint IDs and task IDs can be any string, so they
+are encoded before being used as document IDs:
 
 ```python
 encoded = "id_" + urllib.parse.quote(raw, safe="")
@@ -65,52 +77,70 @@ if len(encoded.encode("utf-8")) > 1000:
     encoded = "sha256_" + hashlib.sha256(raw.encode("utf-8")).hexdigest()
 ```
 
-Composite keys quote each component before joining with `:` so delimiters cannot
-collide:
-
-- **Blob doc ID**: `_encode_doc_id(f"{quote(channel, safe='')}:{quote(str(version), safe='')}")`
-- **Write doc ID**: `_encode_doc_id(f"{quote(task_id, safe='')}:{idx}")`
-
-| Raw Identifier | Encoded Document ID |
+| Raw value | Document ID |
 |---|---|
 | `""` (root `checkpoint_ns`) | `id_` |
 | `"thread-1"` | `id_thread-1` |
 | `"child:1"` | `id_child%3A1` |
-| `"org/user/../__root__"` | `id_org%2Fuser%2F..%2F__root__` |
-| 1,200-byte string | `sha256_<64-char hex digest>` |
+| `"a/b"` | `id_a%2Fb` |
+| a 1,200 character string | `sha256_` followed by 64 hex characters |
 
----
+The raw values are also stored as fields on the checkpoint document, so
+nothing is ever decoded from a document ID. `thread_id` is converted with
+`str()` first.
 
-## 4. Operations, Firestore RPCs, and Index Usage
+## Firestore calls per method
 
-| Method (`sync` / `async`) | Firestore Operations | Index Used |
-|---|---|---|
-| `put` / `aput` | Batched `set()` for thread doc, namespace doc, changed `blobs/`, and checkpoint doc (chunked at 500 ops per `WriteBatch`). | None (direct writes) |
-| `get_tuple` / `aget_tuple` (with `checkpoint_id`) | 1 `Document.get()` on checkpoint + 1 `get_all()` (`BatchGetDocuments`) for all referenced blobs + 1 `writes.stream()`. | None (point lookups + subcollection stream) |
-| `get_tuple` / `aget_tuple` (latest, no `checkpoint_id`) | `checkpoints.order_by("checkpoint_id", DESCENDING).limit(1).stream()` + `get_all()` for blobs + `writes.stream()`. | Automatic single-field index on `checkpoint_id` |
-| `list` / `alist` | Resolves target namespace(s), then `checkpoints.order_by("checkpoint_id", DESCENDING)` with optional `where("checkpoint_id", "<", before_id)` and `limit(n)` (when no metadata `filter` is set). Metadata `filter` is evaluated client-side on deserialized `metadata`. | Automatic single-field index on `checkpoint_id` |
-| `put_writes` / `aput_writes` | 1 `get_all()` to skip already-written regular writes (`idx >= 0`, write-once idempotency), then batched `set()`. Special writes (`idx < 0`) always upsert. | None |
-| `delete_thread` / `adelete_thread` | `list_documents()` over `namespaces` -> `checkpoints` -> `writes` and `blobs`, then batched `delete()` (500/batch). | None |
-| `copy_thread` / `acopy_thread` | Streams all `namespaces`, `blobs`, `checkpoints` (rewriting `thread_id`), and `writes` from source thread and commits batched `set()` to target thread. | None |
-| `prune` / `aprune` | `strategy="delete"` calls `delete_thread`. `strategy="keep_latest"` streams `checkpoints` descending per namespace, deletes all but the first (and their `writes`), and removes unreferenced `blobs`. | Automatic single-field index on `checkpoint_id` |
-| `delete_for_runs` / `adelete_for_runs` | Walks threads and namespaces, querying `checkpoints.where("run_id", "in", chunk)` (chunks of 30), deletes matching checkpoints + `writes`, and prunes unreferenced `blobs`. | Automatic single-field index on `run_id` |
+| Method | Calls |
+|---|---|
+| `put` | One commit: the chunk documents, if any, then the checkpoint document. More commits only when the payload is over about 8 MB. |
+| `put_writes` | One commit. Regular writes use `create`, so a write that already exists is kept. If the commit is rejected because a write exists, one batch get finds which ones, and one more commit stores the rest. Writes to the special channels are replaced. |
+| `get_tuple` with a checkpoint ID | One document get and one query on `langgraph_writes`. One batch get more for each of the checkpoint and its writes when they are chunked. |
+| `get_tuple` without an ID | Same, with a query (`checkpoint_id` descending, limit 1) instead of the get. |
+| `list` | Queries ordered by `checkpoint_id` descending, 20 checkpoints per page, plus one `langgraph_writes` query per checkpoint returned. `before` and `limit` are applied by the query. |
+| `list` with `filter` | Metadata is opaque, so the filter runs on the client: a metadata-only scan of the namespace, 100 checkpoints per page, then one get per match. |
+| `delete_thread` | Lists the namespaces, then per namespace a key-only query for its checkpoints and, per checkpoint, key-only queries for its chunks and writes. Deletes are batched. |
+| `copy_thread` | Lists the namespaces, pages through each one's checkpoints, and reads each checkpoint's chunks and writes. Writes are batched, each checkpoint document after its parts. |
 
----
+`list` and `delete_thread` without a thread ID walk every thread in the
+collection.
 
-## 5. Limits & Operational Considerations
+## Indexes
 
-- **1 MiB Firestore document limit**: Each serialized checkpoint skeleton,
-  channel blob, and pending write must fit within Firestore's 1 MiB single
-  document limit. Splitting channel values into `blobs/` reduces document size
-  across multiple channels, but a single unbounded message list channel can
-  still approach 1 MiB unless pruned at the graph/reducer level.
-- **Batch and filter chunking**: Multi-document writes/deletes are automatically
-  split into chunks of 500 (`WRITE_BATCH_SIZE`), and `run_id in [...]` queries
-  are split into chunks of 30 (`IN_FILTER_CHUNK_SIZE`).
-- **`delete_for_runs` scaling**: To avoid requiring a manual Collection Group
-  index on `checkpoints.run_id`, `delete_for_runs` walks thread/namespace
-  subcollections. For deployments with very large thread counts that rely
-  heavily on `delete_for_runs`, a Collection Group index override on `run_id`
-  would be the natural future optimization.
-- **Native mode required**: Firestore must be in Native mode (Datastore mode is
-  not supported).
+Every query is on the `checkpoint_id` field of one `langgraph_checkpoints`
+subcollection.
+
+- Standard edition: the automatic single-field index covers it. No composite
+  index is needed.
+- Enterprise edition: no index is created automatically. Without an index on
+  `checkpoint_id` for `langgraph_checkpoints`, finding the newest checkpoint
+  scans that namespace's checkpoints.
+
+The payload fields (`checkpoint_data`, `metadata_data`, `value_data`, `data`)
+are never queried, so they can be exempted from indexing.
+
+## Clients
+
+- `client=` only: synchronous methods use it, and asynchronous methods run on
+  it in a worker thread.
+- `async_client=` only: asynchronous methods use it, and synchronous methods
+  raise `RuntimeError`.
+- Both: each kind of method uses its own client.
+- Neither: default clients are created on first use.
+
+## What is not implemented
+
+- `prune` and `delete_for_runs` raise `NotImplementedError`. Dropping
+  ancestor checkpoints breaks `DeltaChannel` state, which is rebuilt from the
+  pending writes of ancestors, so they need more than deleting documents.
+- There is no expiry. Checkpoints stay until `delete_thread` is called.
+
+## Costs to know about
+
+- State is stored in full at every checkpoint. A channel that keeps growing,
+  such as a message list, is rewritten each step.
+- `get_state_history` without `limit` reads every checkpoint of the thread,
+  and one pending-writes query for each.
+- A metadata `filter` scans the whole namespace.
+- Loading a `DeltaChannel` walks back through ancestor checkpoints until the
+  last snapshot, two calls per ancestor.

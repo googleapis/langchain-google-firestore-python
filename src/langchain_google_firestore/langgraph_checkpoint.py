@@ -20,9 +20,10 @@ import asyncio
 import hashlib
 import random
 from collections.abc import AsyncIterator, Iterator, Sequence
-from typing import TYPE_CHECKING, Any, List, Optional, Tuple, cast
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, cast
 from urllib.parse import quote
 
+from google.api_core.exceptions import AlreadyExists
 from google.cloud import firestore  # type: ignore
 from google.cloud.firestore_v1.base_query import FieldFilter  # type: ignore
 from langchain_core.runnables import RunnableConfig
@@ -47,13 +48,29 @@ if TYPE_CHECKING:
 
 USER_AGENT = "langchain-google-firestore-python:checkpoint/" + __version__
 DEFAULT_COLLECTION = "LangGraphCheckpoints"
+NAMESPACES_COLLECTION = "langgraph_namespaces"
+CHECKPOINTS_COLLECTION = "langgraph_checkpoints"
+WRITES_COLLECTION = "langgraph_writes"
+CHUNKS_COLLECTION = "langgraph_chunks"
+
 WRITE_BATCH_SIZE = 500
-IN_FILTER_CHUNK_SIZE = 30
+LIST_PAGE_SIZE = 20
+FILTER_SCAN_PAGE_SIZE = 100
+
+# Firestore rejects documents over 1 MiB and API requests over 10 MiB. The
+# limits below leave room for document names and the small bookkeeping fields.
+_MAX_INLINE_BYTES = 900_000
+_CHUNK_BYTES = 900_000
+_MAX_BATCH_BYTES = 8_000_000
 _MAX_ENCODED_DOC_ID_BYTES = 1000
-_NAMESPACES_SUBCOLLECTION = "namespaces"
-_CHECKPOINTS_SUBCOLLECTION = "checkpoints"
-_WRITES_SUBCOLLECTION = "writes"
-_BLOBS_SUBCOLLECTION = "blobs"
+
+_METADATA_FIELDS = ["checkpoint_id", "metadata_type", "metadata_data"]
+_DOCUMENT_ID_FIELD = "__name__"
+
+# (kind, document reference, document data); kind is "set", "create" or "delete".
+_Op = Tuple[str, Any, Optional[Dict[str, Any]]]
+# (write once, write reference, write document, [(chunk reference, chunk document)])
+_WriteEntry = Tuple[bool, Any, Dict[str, Any], List[Tuple[Any, Dict[str, Any]]]]
 
 
 def _encode_doc_id(raw: str) -> str:
@@ -64,100 +81,242 @@ def _encode_doc_id(raw: str) -> str:
     return encoded
 
 
-def _encode_blob_id(channel: str, version: str | int | float) -> str:
-    """Build a collision-free Firestore doc ID for a (channel, version) blob."""
-    return _encode_doc_id(f"{quote(channel, safe='')}:{quote(str(version), safe='')}")
-
-
 def _encode_write_id(task_id: str, idx: int) -> str:
     """Build a collision-free Firestore doc ID for a (task_id, idx) write."""
     return _encode_doc_id(f"{quote(task_id, safe='')}:{idx}")
 
 
-def _chunked(items: Sequence[Any], size: int) -> Iterator[Sequence[Any]]:
-    """Yield fixed-size chunks from a sequence."""
-    for start in range(0, len(items), size):
-        yield items[start : start + size]
+def _split_chunks(data: bytes) -> List[bytes]:
+    """Split a serialized value into pieces that each fit in one document."""
+    return [data[i : i + _CHUNK_BYTES] for i in range(0, len(data), _CHUNK_BYTES)]
+
+
+def _checkpoint_chunk_refs(cp_ref: Any, count: int) -> List[Any]:
+    """References of the chunk documents holding a checkpoint's payload."""
+    chunks = cp_ref.collection(CHUNKS_COLLECTION)
+    return [chunks.document(f"cp_{index:06d}") for index in range(count)]
+
+
+def _write_chunk_refs(cp_ref: Any, write_doc_id: str, count: int) -> List[Any]:
+    """References of the chunk documents holding one pending write's value."""
+    chunks = cp_ref.collection(CHUNKS_COLLECTION)
+    return [chunks.document(f"{write_doc_id}_{index:06d}") for index in range(count)]
+
+
+def _join_chunks(refs: Sequence[Any], chunk_data: Dict[str, bytes], what: str) -> bytes:
+    """Reassemble a chunked value, failing loudly if any piece is missing."""
+    parts: List[bytes] = []
+    for ref in refs:
+        if ref.id not in chunk_data:
+            raise RuntimeError(
+                f"{what} is incomplete: chunk document '{ref.id}' is missing. "
+                "The value was only partially written or partially deleted."
+            )
+        parts.append(chunk_data[ref.id])
+    return b"".join(parts)
+
+
+def _op_bytes(data: Optional[Dict[str, Any]]) -> int:
+    """Rough request size of one write, used to keep batches under the limit."""
+    size = 512
+    if data:
+        for value in data.values():
+            if isinstance(value, (bytes, str)):
+                size += len(value)
+    return size
+
+
+def _apply_ops(batch: Any, ops: Sequence[_Op]) -> None:
+    for kind, ref, data in ops:
+        if kind == "delete":
+            batch.delete(ref)
+        elif kind == "create":
+            batch.create(ref, data)
+        else:
+            batch.set(ref, data)
+
+
+def _keys_only(collection: Any) -> Any:
+    """Query the documents of a collection without fetching their fields.
+
+    Listing documents can return their contents, and a page of chunk documents
+    is larger than some clients accept in one response.
+    """
+    return collection.select([_DOCUMENT_ID_FIELD])
+
+
+class _BatchWriter:
+    """Commits buffered writes in order, in batches that fit the API limits."""
+
+    def __init__(self, client: Any) -> None:
+        self._client = client
+        self._ops: List[_Op] = []
+        self._bytes = 0
+
+    def add(self, kind: str, ref: Any, data: Optional[Dict[str, Any]] = None) -> None:
+        size = _op_bytes(data)
+        if self._ops and (
+            len(self._ops) >= WRITE_BATCH_SIZE or self._bytes + size > _MAX_BATCH_BYTES
+        ):
+            self.flush()
+        self._ops.append((kind, ref, data))
+        self._bytes += size
+
+    def flush(self) -> None:
+        if not self._ops:
+            return
+        batch = self._client.batch()
+        _apply_ops(batch, self._ops)
+        self._ops = []
+        self._bytes = 0
+        batch.commit()
+
+
+class _AsyncBatchWriter:
+    """Async counterpart of `_BatchWriter`."""
+
+    def __init__(self, client: Any) -> None:
+        self._client = client
+        self._ops: List[_Op] = []
+        self._bytes = 0
+
+    async def add(
+        self, kind: str, ref: Any, data: Optional[Dict[str, Any]] = None
+    ) -> None:
+        size = _op_bytes(data)
+        if self._ops and (
+            len(self._ops) >= WRITE_BATCH_SIZE or self._bytes + size > _MAX_BATCH_BYTES
+        ):
+            await self.flush()
+        self._ops.append((kind, ref, data))
+        self._bytes += size
+
+    async def flush(self) -> None:
+        if not self._ops:
+            return
+        batch = self._client.batch()
+        _apply_ops(batch, self._ops)
+        self._ops = []
+        self._bytes = 0
+        await batch.commit()
 
 
 def _matches_metadata_filter(
     metadata: CheckpointMetadata,
-    filter_criteria: Optional[dict[str, Any]],
+    filter_criteria: Optional[Dict[str, Any]],
 ) -> bool:
     """Return True if metadata satisfies every exact-match filter criterion."""
     if not filter_criteria:
         return True
-    return all(metadata.get(key) == value for key, value in filter_criteria.items())
+    return all(
+        cast(Dict[str, Any], metadata).get(key) == value
+        for key, value in filter_criteria.items()
+    )
+
+
+def _accept(
+    serde: SerializerProtocol,
+    data: Dict[str, Any],
+    before_id: Optional[str],
+    filter_criteria: Optional[Dict[str, Any]],
+) -> Optional[CheckpointMetadata]:
+    """Return a listed checkpoint's metadata, or None if it is filtered out."""
+    if before_id is not None and data["checkpoint_id"] >= before_id:
+        return None
+    metadata: CheckpointMetadata = serde.loads_typed(
+        (data["metadata_type"], data["metadata_data"])
+    )
+    if not _matches_metadata_filter(metadata, filter_criteria):
+        return None
+    return metadata
+
+
+def _list_bounds(
+    config: Optional[RunnableConfig], before: Optional[RunnableConfig]
+) -> Tuple[Optional[str], Optional[str]]:
+    """Extract the exact checkpoint ID and the `before` cursor of a listing."""
+    target_id = (config or {}).get("configurable", {}).get("checkpoint_id")
+    before_id = (before or {}).get("configurable", {}).get("checkpoint_id")
+    return target_id, before_id
+
+
+def _page_size(
+    filter_criteria: Optional[Dict[str, Any]], remaining: Optional[int]
+) -> int:
+    if filter_criteria:
+        return FILTER_SCAN_PAGE_SIZE
+    if remaining is None:
+        return LIST_PAGE_SIZE
+    return min(LIST_PAGE_SIZE, remaining)
+
+
+def _checkpoint_page_query(
+    checkpoints: Any, cursor: Optional[str], page_size: int, metadata_only: bool
+) -> Any:
+    """Query one page of checkpoints, newest first, older than `cursor`."""
+    query = checkpoints.order_by("checkpoint_id", direction=firestore.Query.DESCENDING)
+    if cursor is not None:
+        query = query.where(filter=FieldFilter("checkpoint_id", "<", cursor))
+    if metadata_only:
+        query = query.select(_METADATA_FIELDS)
+    return query.limit(page_size)
+
+
+def _pending_chunk_refs(
+    cp_ref: Any, rows: Sequence[Tuple[str, Dict[str, Any]]]
+) -> List[Any]:
+    """References of every chunk document needed by a checkpoint's writes."""
+    refs: List[Any] = []
+    for doc_id, data in rows:
+        refs.extend(_write_chunk_refs(cp_ref, doc_id, data.get("chunk_count", 0)))
+    return refs
 
 
 def _decode_pending_writes(
     serde: SerializerProtocol,
-    write_dicts: Sequence[dict[str, Any]],
-) -> list[PendingWrite]:
-    """Sort pending writes in writes_sort_key order and deserialize values."""
+    cp_ref: Any,
+    rows: Sequence[Tuple[str, Dict[str, Any]]],
+    chunk_data: Dict[str, bytes],
+) -> List[PendingWrite]:
+    """Order pending writes by (task_path, task_id, idx) and decode them."""
     ordered = sorted(
-        write_dicts,
-        key=lambda item: (item.get("task_path", ""), item["task_id"], item["idx"]),
+        rows,
+        key=lambda row: (row[1].get("task_path", ""), row[1]["task_id"], row[1]["idx"]),
     )
-    return [
-        (
-            item["task_id"],
-            item["channel"],
-            serde.loads_typed((item["value_type"], item["value_data"])),
+    pending: List[PendingWrite] = []
+    for doc_id, data in ordered:
+        count = data.get("chunk_count", 0)
+        if count:
+            value = _join_chunks(
+                _write_chunk_refs(cp_ref, doc_id, count),
+                chunk_data,
+                f"Pending write '{doc_id}'",
+            )
+        else:
+            value = data["value_data"]
+        pending.append(
+            (
+                data["task_id"],
+                data["channel"],
+                serde.loads_typed((data["value_type"], value)),
+            )
         )
-        for item in ordered
-    ]
-
-
-def _decode_channel_values(
-    serde: SerializerProtocol,
-    channel_versions: ChannelVersions,
-    blob_snapshots: Sequence[Any],
-) -> dict[str, Any]:
-    """Reconstruct channel_values from fetched Firestore blob snapshots."""
-    blobs_by_id: dict[str, dict[str, Any]] = {}
-    for snapshot in blob_snapshots:
-        if snapshot.exists:
-            blobs_by_id[snapshot.id] = snapshot.to_dict() or {}
-
-    channel_values: dict[str, Any] = {}
-    for channel, version in channel_versions.items():
-        blob = blobs_by_id.get(_encode_blob_id(channel, version))
-        if blob is None or blob.get("type") == "empty":
-            continue
-        channel_values[channel] = serde.loads_typed((blob["type"], blob["data"]))
-    return channel_values
-
-
-def _referenced_blob_ids(
-    serde: SerializerProtocol,
-    checkpoint_dicts: Sequence[dict[str, Any]],
-) -> set[str]:
-    """Return the set of blob doc IDs referenced by the given checkpoint docs."""
-    referenced: set[str] = set()
-    for data in checkpoint_dicts:
-        checkpoint_dict = serde.loads_typed(
-            (data["checkpoint_type"], data["checkpoint_data"])
-        )
-        for channel, version in checkpoint_dict.get("channel_versions", {}).items():
-            referenced.add(_encode_blob_id(channel, version))
-    return referenced
+    return pending
 
 
 def _build_checkpoint_tuple(
     serde: SerializerProtocol,
-    data: dict[str, Any],
-    checkpoint_dict: dict[str, Any],
-    channel_values: dict[str, Any],
-    pending_writes: list[PendingWrite],
+    data: Dict[str, Any],
+    payload: bytes,
+    pending_writes: List[PendingWrite],
     metadata: Optional[CheckpointMetadata] = None,
 ) -> CheckpointTuple:
-    """Assemble a CheckpointTuple from decoded Firestore document data."""
+    """Assemble a CheckpointTuple from a checkpoint document and its parts."""
     thread_id: str = data["thread_id"]
     checkpoint_ns: str = data["checkpoint_ns"]
-    checkpoint_id: str = data["checkpoint_id"]
     parent_checkpoint_id: Optional[str] = data.get("parent_checkpoint_id")
 
+    checkpoint = cast(Checkpoint, serde.loads_typed((data["checkpoint_type"], payload)))
     resolved_metadata: CheckpointMetadata = (
         metadata
         if metadata is not None
@@ -174,22 +333,15 @@ def _build_checkpoint_tuple(
         if parent_checkpoint_id
         else None
     )
-    checkpoint_payload = cast(
-        Checkpoint,
-        {
-            **checkpoint_dict,
-            "channel_values": channel_values,
-        },
-    )
     return CheckpointTuple(
         config={
             "configurable": {
                 "thread_id": thread_id,
                 "checkpoint_ns": checkpoint_ns,
-                "checkpoint_id": checkpoint_id,
+                "checkpoint_id": data["checkpoint_id"],
             }
         },
-        checkpoint=checkpoint_payload,
+        checkpoint=checkpoint,
         metadata=resolved_metadata,
         parent_config=parent_config,
         pending_writes=pending_writes,
@@ -199,32 +351,36 @@ def _build_checkpoint_tuple(
 class FirestoreCheckpointSaver(BaseCheckpointSaver[str]):
     """LangGraph checkpointer backed by Google Cloud Firestore (Native mode).
 
-    Checkpoints are stored hierarchically without requiring custom composite
-    indexes::
+    Every checkpoint is self-contained: one document holds the whole serialized
+    checkpoint, including its channel values, and nothing is shared between
+    checkpoints. Pending writes live in a subcollection of their checkpoint::
 
-        {collection}/
-          {encoded_thread_id}/
-            namespaces/
-              {encoded_checkpoint_ns}/
-                blobs/
-                  {encoded_channel_version}
-                checkpoints/
-                  {encoded_checkpoint_id}/
-                    writes/
-                      {encoded_task_idx}
+        {collection}/{thread}/langgraph_namespaces/{checkpoint_ns}/
+          langgraph_checkpoints/{checkpoint_id}
+            langgraph_writes/{task_id and index}
+            langgraph_chunks/{chunk}
 
-    Both synchronous (``client``) and native asynchronous (``async_client``)
-    Firestore clients are supported. If only a synchronous ``client`` is
-    supplied, async methods delegate to that client via ``asyncio.to_thread``.
+    A value that would not fit in a single Firestore document (1 MiB) is split
+    across `langgraph_chunks` documents and reassembled on read. The checkpoint
+    document is always written last, so a checkpoint is never visible before
+    all of its chunks are stored.
+
+    No documents are written for threads or namespaces; they exist only as
+    path segments.
+
+    `put`, `put_writes`, `get_tuple`, `list`, `delete_thread` and
+    `copy_thread` are implemented. `prune` and `delete_for_runs` are not.
 
     Args:
-        collection: Top-level Firestore collection path for storing
-            checkpoints. Defaults to ``"LangGraphCheckpoints"``.
-        client: Optional synchronous ``google.cloud.firestore.Client``.
-        async_client: Optional asynchronous
-            ``google.cloud.firestore.AsyncClient``.
-        serde: Optional serializer for encoding/decoding checkpoints and
-            values. Defaults to LangGraph's ``JsonPlusSerializer``.
+        collection: Top-level Firestore collection that holds the checkpoints.
+        client: Synchronous Firestore client. When only this client is given,
+            the asynchronous methods run on it in a worker thread.
+        async_client: Asynchronous Firestore client. When only this client is
+            given, the synchronous methods raise `RuntimeError`.
+        serde: Serializer for checkpoints and values. Defaults to LangGraph's
+            `JsonPlusSerializer`.
+
+    If neither client is given, default clients are created on first use.
     """
 
     def __init__(
@@ -236,7 +392,8 @@ class FirestoreCheckpointSaver(BaseCheckpointSaver[str]):
     ) -> None:
         super().__init__(serde=serde)
         self.collection_name = collection
-        self._sync_client_injected = client is not None
+        self._has_sync_client = client is not None
+        self._has_async_client = async_client is not None
         self._client: Optional[Client] = (
             client_with_user_agent(USER_AGENT, client) if client is not None else None
         )
@@ -248,21 +405,33 @@ class FirestoreCheckpointSaver(BaseCheckpointSaver[str]):
 
     @property
     def client(self) -> Client:
-        """Return the synchronous Firestore client, creating one lazily."""
+        """The synchronous Firestore client."""
         if self._client is None:
+            if self._has_async_client:
+                raise RuntimeError(
+                    "This FirestoreCheckpointSaver was created with only "
+                    "`async_client`, so its synchronous methods are unavailable. "
+                    "Pass `client=` as well to use them."
+                )
             self._client = client_with_user_agent(USER_AGENT, None)
         return self._client
 
     @property
     def async_client(self) -> AsyncClient:
-        """Return the asynchronous Firestore client, creating one lazily."""
+        """The asynchronous Firestore client."""
         if self._async_client is None:
+            if self._has_sync_client:
+                raise RuntimeError(
+                    "This FirestoreCheckpointSaver was created with only "
+                    "`client`; its asynchronous methods run on that client in a "
+                    "worker thread. Pass `async_client=` to use an async client."
+                )
             self._async_client = async_client_with_user_agent(USER_AGENT, None)
         return self._async_client
 
     def _use_sync_in_thread(self) -> bool:
-        """Use worker-thread delegation when only a sync client was injected."""
-        return self._async_client is None and self._sync_client_injected
+        """Whether async methods should delegate to the sync client."""
+        return self._has_sync_client and not self._has_async_client
 
     def _thread_ref(self, firestore_client: Any, thread_id: str) -> Any:
         return firestore_client.collection(self.collection_name).document(
@@ -274,85 +443,65 @@ class FirestoreCheckpointSaver(BaseCheckpointSaver[str]):
     ) -> Any:
         return (
             self._thread_ref(firestore_client, thread_id)
-            .collection(_NAMESPACES_SUBCOLLECTION)
+            .collection(NAMESPACES_COLLECTION)
             .document(_encode_doc_id(checkpoint_ns))
         )
 
-    def _prepare_put_ops(
+    def _checkpoints(
+        self, firestore_client: Any, thread_id: str, checkpoint_ns: str
+    ) -> Any:
+        return self._namespace_ref(
+            firestore_client, thread_id, checkpoint_ns
+        ).collection(CHECKPOINTS_COLLECTION)
+
+    def _checkpoint_ops(
         self,
         firestore_client: Any,
         config: RunnableConfig,
         checkpoint: Checkpoint,
         metadata: CheckpointMetadata,
-        new_versions: ChannelVersions,
-    ) -> Tuple[RunnableConfig, list[Tuple[Any, dict[str, Any], bool]]]:
-        thread_id: str = config["configurable"]["thread_id"]
+    ) -> Tuple[RunnableConfig, List[_Op]]:
+        """Build the writes that store one checkpoint; its document comes last."""
+        thread_id = str(config["configurable"]["thread_id"])
         checkpoint_ns: str = config["configurable"].get("checkpoint_ns", "")
         parent_checkpoint_id: Optional[str] = config["configurable"].get(
             "checkpoint_id"
         )
         checkpoint_id: str = checkpoint["id"]
 
-        checkpoint_copy: dict[str, Any] = dict(checkpoint)
-        channel_values: dict[str, Any] = checkpoint_copy.pop("channel_values", {})
-        checkpoint_type, checkpoint_data = self.serde.dumps_typed(checkpoint_copy)
+        checkpoint_type, payload = self.serde.dumps_typed(checkpoint)
+        metadata_type, metadata_data = self.serde.dumps_typed(
+            get_checkpoint_metadata(config, metadata)
+        )
+        if len(metadata_data) > _MAX_INLINE_BYTES:
+            raise ValueError(
+                f"Checkpoint metadata is {len(metadata_data)} bytes, which does "
+                f"not fit in a Firestore document (limit {_MAX_INLINE_BYTES})."
+            )
 
-        full_metadata = get_checkpoint_metadata(config, metadata)
-        metadata_type, metadata_data = self.serde.dumps_typed(full_metadata)
-        raw_run_id = full_metadata.get("run_id")
-        run_id = raw_run_id if isinstance(raw_run_id, str) else None
-
-        thread_ref = self._thread_ref(firestore_client, thread_id)
-        ns_ref = self._namespace_ref(firestore_client, thread_id, checkpoint_ns)
-        blobs_col = ns_ref.collection(_BLOBS_SUBCOLLECTION)
-        cp_ref = ns_ref.collection(_CHECKPOINTS_SUBCOLLECTION).document(
+        cp_ref = self._checkpoints(firestore_client, thread_id, checkpoint_ns).document(
             _encode_doc_id(checkpoint_id)
         )
-
-        ops: list[Tuple[Any, dict[str, Any], bool]] = [
-            (thread_ref, {"thread_id": thread_id}, True),
-            (
-                ns_ref,
-                {"thread_id": thread_id, "checkpoint_ns": checkpoint_ns},
-                True,
-            ),
-        ]
-        for channel, version in new_versions.items():
-            if channel in channel_values:
-                blob_type, blob_data = self.serde.dumps_typed(channel_values[channel])
-            else:
-                blob_type, blob_data = "empty", b""
-            blob_ref = blobs_col.document(_encode_blob_id(channel, version))
-            ops.append(
-                (
-                    blob_ref,
-                    {
-                        "channel": channel,
-                        "version": str(version),
-                        "type": blob_type,
-                        "data": blob_data,
-                    },
-                    False,
-                )
-            )
-
-        ops.append(
-            (
-                cp_ref,
-                {
-                    "thread_id": thread_id,
-                    "checkpoint_ns": checkpoint_ns,
-                    "checkpoint_id": checkpoint_id,
-                    "parent_checkpoint_id": parent_checkpoint_id,
-                    "checkpoint_type": checkpoint_type,
-                    "checkpoint_data": checkpoint_data,
-                    "metadata_type": metadata_type,
-                    "metadata_data": metadata_data,
-                    "run_id": run_id,
-                },
-                False,
-            )
-        )
+        document: Dict[str, Any] = {
+            "thread_id": thread_id,
+            "checkpoint_ns": checkpoint_ns,
+            "checkpoint_id": checkpoint_id,
+            "parent_checkpoint_id": parent_checkpoint_id,
+            "checkpoint_type": checkpoint_type,
+            "checkpoint_size": len(payload),
+            "metadata_type": metadata_type,
+            "metadata_data": metadata_data,
+        }
+        ops: List[_Op] = []
+        if len(payload) + len(metadata_data) <= _MAX_INLINE_BYTES:
+            document["checkpoint_data"] = payload
+            document["chunk_count"] = 0
+        else:
+            chunks = _split_chunks(payload)
+            document["chunk_count"] = len(chunks)
+            for ref, chunk in zip(_checkpoint_chunk_refs(cp_ref, len(chunks)), chunks):
+                ops.append(("set", ref, {"data": chunk}))
+        ops.append(("set", cp_ref, document))
 
         stored_config: RunnableConfig = {
             "configurable": {
@@ -363,425 +512,56 @@ class FirestoreCheckpointSaver(BaseCheckpointSaver[str]):
         }
         return stored_config, ops
 
-    def _prepare_write_entries(
+    def _write_entries(
         self,
         firestore_client: Any,
         config: RunnableConfig,
         writes: Sequence[Tuple[str, Any]],
         task_id: str,
         task_path: str,
-    ) -> list[Tuple[int, Any, dict[str, Any]]]:
-        thread_id: str = config["configurable"]["thread_id"]
+    ) -> List[_WriteEntry]:
+        """Build the documents that store one task's pending writes."""
+        thread_id = str(config["configurable"]["thread_id"])
         checkpoint_ns: str = config["configurable"].get("checkpoint_ns", "")
         checkpoint_id: str = config["configurable"]["checkpoint_id"]
-
-        writes_col = (
-            self._namespace_ref(firestore_client, thread_id, checkpoint_ns)
-            .collection(_CHECKPOINTS_SUBCOLLECTION)
-            .document(_encode_doc_id(checkpoint_id))
-            .collection(_WRITES_SUBCOLLECTION)
+        cp_ref = self._checkpoints(firestore_client, thread_id, checkpoint_ns).document(
+            _encode_doc_id(checkpoint_id)
         )
+        writes_col = cp_ref.collection(WRITES_COLLECTION)
 
-        entries: list[Tuple[int, Any, dict[str, Any]]] = []
+        entries: List[_WriteEntry] = []
         for idx, (channel, value) in enumerate(writes):
             write_idx = WRITES_IDX_MAP.get(channel, idx)
             value_type, value_data = self.serde.dumps_typed(value)
-            write_ref = writes_col.document(_encode_write_id(task_id, write_idx))
+            write_doc_id = _encode_write_id(task_id, write_idx)
+            document: Dict[str, Any] = {
+                "task_id": task_id,
+                "idx": write_idx,
+                "channel": channel,
+                "task_path": task_path,
+                "value_type": value_type,
+                "value_size": len(value_data),
+            }
+            chunk_docs: List[Tuple[Any, Dict[str, Any]]] = []
+            if len(value_data) <= _MAX_INLINE_BYTES:
+                document["value_data"] = value_data
+                document["chunk_count"] = 0
+            else:
+                chunks = _split_chunks(value_data)
+                document["chunk_count"] = len(chunks)
+                refs = _write_chunk_refs(cp_ref, write_doc_id, len(chunks))
+                chunk_docs = [
+                    (ref, {"data": chunk}) for ref, chunk in zip(refs, chunks)
+                ]
             entries.append(
                 (
-                    write_idx,
-                    write_ref,
-                    {
-                        "task_id": task_id,
-                        "idx": write_idx,
-                        "channel": channel,
-                        "task_path": task_path,
-                        "value_type": value_type,
-                        "value_data": value_data,
-                    },
+                    write_idx >= 0,
+                    writes_col.document(write_doc_id),
+                    document,
+                    chunk_docs,
                 )
             )
         return entries
-
-    # ------------------------------------------------------------------
-    # Synchronous batch & helper methods
-    # ------------------------------------------------------------------
-
-    def _commit_sets_sync(
-        self, ops: Sequence[Tuple[Any, dict[str, Any], bool]]
-    ) -> None:
-        for chunk in _chunked(ops, WRITE_BATCH_SIZE):
-            batch = self.client.batch()
-            for doc_ref, data, merge in chunk:
-                batch.set(doc_ref, data, merge=merge)
-            batch.commit()
-
-    def _commit_deletes_sync(self, refs: Sequence[Any]) -> None:
-        for chunk in _chunked(refs, WRITE_BATCH_SIZE):
-            batch = self.client.batch()
-            for doc_ref in chunk:
-                batch.delete(doc_ref)
-            batch.commit()
-
-    def _load_tuple_sync(
-        self,
-        ns_ref: Any,
-        cp_snapshot: Any,
-        metadata: Optional[CheckpointMetadata] = None,
-    ) -> CheckpointTuple:
-        data = cp_snapshot.to_dict() or {}
-        checkpoint_dict = self.serde.loads_typed(
-            (data["checkpoint_type"], data["checkpoint_data"])
-        )
-        channel_versions: ChannelVersions = checkpoint_dict.get("channel_versions", {})
-
-        blob_snapshots: List[Any] = []
-        if channel_versions:
-            blobs_col = ns_ref.collection(_BLOBS_SUBCOLLECTION)
-            blob_refs = [
-                blobs_col.document(_encode_blob_id(channel, version))
-                for channel, version in channel_versions.items()
-            ]
-            blob_snapshots = list(self.client.get_all(blob_refs))
-
-        channel_values = _decode_channel_values(
-            self.serde, channel_versions, blob_snapshots
-        )
-        write_dicts = [
-            w.to_dict() or {}
-            for w in cp_snapshot.reference.collection(_WRITES_SUBCOLLECTION).stream()
-        ]
-        pending_writes = _decode_pending_writes(self.serde, write_dicts)
-        return _build_checkpoint_tuple(
-            self.serde,
-            data,
-            checkpoint_dict,
-            channel_values,
-            pending_writes,
-            metadata=metadata,
-        )
-
-    def _iter_namespace_refs_sync(self, config: Optional[RunnableConfig]) -> list[Any]:
-        configurable = config.get("configurable", {}) if config else {}
-        thread_id = configurable.get("thread_id")
-        if thread_id is None:
-            refs: list[Any] = []
-            for thread_ref in self.client.collection(
-                self.collection_name
-            ).list_documents():
-                refs.extend(
-                    thread_ref.collection(_NAMESPACES_SUBCOLLECTION).list_documents()
-                )
-            return refs
-
-        checkpoint_ns = configurable.get("checkpoint_ns")
-        if checkpoint_ns is not None:
-            return [self._namespace_ref(self.client, thread_id, checkpoint_ns)]
-
-        thread_ref = self._thread_ref(self.client, thread_id)
-        return list(thread_ref.collection(_NAMESPACES_SUBCOLLECTION).list_documents())
-
-    def _prune_unreferenced_blobs_sync(
-        self, ns_ref: Any, kept_checkpoint_dicts: Sequence[dict[str, Any]]
-    ) -> None:
-        referenced = _referenced_blob_ids(self.serde, kept_checkpoint_dicts)
-        stale_blob_refs = [
-            blob_ref
-            for blob_ref in ns_ref.collection(_BLOBS_SUBCOLLECTION).list_documents()
-            if blob_ref.id not in referenced
-        ]
-        self._commit_deletes_sync(stale_blob_refs)
-
-    # ------------------------------------------------------------------
-    # Synchronous BaseCheckpointSaver methods
-    # ------------------------------------------------------------------
-
-    def get_tuple(self, config: RunnableConfig) -> Optional[CheckpointTuple]:
-        """Fetch a checkpoint tuple from Firestore."""
-        thread_id: str = config["configurable"]["thread_id"]
-        checkpoint_ns: str = config["configurable"].get("checkpoint_ns", "")
-        checkpoint_id = get_checkpoint_id(config)
-
-        ns_ref = self._namespace_ref(self.client, thread_id, checkpoint_ns)
-        checkpoints_col = ns_ref.collection(_CHECKPOINTS_SUBCOLLECTION)
-
-        if checkpoint_id:
-            snapshot = checkpoints_col.document(_encode_doc_id(checkpoint_id)).get()
-            if not snapshot.exists:
-                return None
-            return self._load_tuple_sync(ns_ref, snapshot)
-
-        snapshots = list(
-            checkpoints_col.order_by(
-                "checkpoint_id", direction=firestore.Query.DESCENDING
-            )
-            .limit(1)
-            .stream()
-        )
-        if not snapshots:
-            return None
-        return self._load_tuple_sync(ns_ref, snapshots[0])
-
-    def list(
-        self,
-        config: Optional[RunnableConfig],
-        *,
-        filter: Optional[dict[str, Any]] = None,
-        before: Optional[RunnableConfig] = None,
-        limit: Optional[int] = None,
-    ) -> Iterator[CheckpointTuple]:
-        """List checkpoints matching the given criteria, newest first."""
-        if limit is not None and limit <= 0:
-            return
-
-        remaining = limit
-        config_checkpoint_id = (
-            get_checkpoint_id(config) if config and "configurable" in config else None
-        )
-        before_id = (
-            get_checkpoint_id(before) if before and "configurable" in before else None
-        )
-
-        for ns_ref in self._iter_namespace_refs_sync(config):
-            checkpoints_col = ns_ref.collection(_CHECKPOINTS_SUBCOLLECTION)
-            if config_checkpoint_id is not None:
-                snap = checkpoints_col.document(
-                    _encode_doc_id(config_checkpoint_id)
-                ).get()
-                docs = [snap] if snap.exists else []
-            else:
-                query = checkpoints_col.order_by(
-                    "checkpoint_id", direction=firestore.Query.DESCENDING
-                )
-                if before_id is not None:
-                    query = query.where(
-                        filter=FieldFilter("checkpoint_id", "<", before_id)
-                    )
-                if not filter and remaining is not None:
-                    query = query.limit(remaining)
-                docs = list(query.stream())
-
-            for snap in docs:
-                data = snap.to_dict() or {}
-                if before_id is not None and data["checkpoint_id"] >= before_id:
-                    continue
-                metadata: CheckpointMetadata = self.serde.loads_typed(
-                    (data["metadata_type"], data["metadata_data"])
-                )
-                if not _matches_metadata_filter(metadata, filter):
-                    continue
-                yield self._load_tuple_sync(ns_ref, snap, metadata=metadata)
-                if remaining is not None:
-                    remaining -= 1
-                    if remaining <= 0:
-                        return
-
-    def put(
-        self,
-        config: RunnableConfig,
-        checkpoint: Checkpoint,
-        metadata: CheckpointMetadata,
-        new_versions: ChannelVersions,
-    ) -> RunnableConfig:
-        """Store a checkpoint and its updated channel blobs in Firestore."""
-        stored_config, ops = self._prepare_put_ops(
-            self.client, config, checkpoint, metadata, new_versions
-        )
-        self._commit_sets_sync(ops)
-        return stored_config
-
-    def put_writes(
-        self,
-        config: RunnableConfig,
-        writes: Sequence[Tuple[str, Any]],
-        task_id: str,
-        task_path: str = "",
-    ) -> None:
-        """Store pending writes linked to a checkpoint."""
-        if not writes:
-            return
-
-        entries = self._prepare_write_entries(
-            self.client, config, writes, task_id, task_path
-        )
-        regular_refs = [ref for write_idx, ref, _ in entries if write_idx >= 0]
-        existing_ids: set[str] = set()
-        if regular_refs:
-            for snap in self.client.get_all(regular_refs):
-                if snap.exists:
-                    existing_ids.add(snap.id)
-
-        ops: List[Tuple[Any, dict[str, Any], bool]] = []
-        for write_idx, write_ref, data in entries:
-            if write_idx >= 0 and write_ref.id in existing_ids:
-                continue
-            ops.append((write_ref, data, False))
-        self._commit_sets_sync(ops)
-
-    def delete_thread(self, thread_id: str) -> None:
-        """Delete all checkpoints, blobs, and writes for a thread ID."""
-        thread_ref = self._thread_ref(self.client, thread_id)
-        refs_to_delete: List[Any] = []
-        for ns_ref in thread_ref.collection(_NAMESPACES_SUBCOLLECTION).list_documents():
-            for cp_ref in ns_ref.collection(
-                _CHECKPOINTS_SUBCOLLECTION
-            ).list_documents():
-                refs_to_delete.extend(
-                    cp_ref.collection(_WRITES_SUBCOLLECTION).list_documents()
-                )
-                refs_to_delete.append(cp_ref)
-            refs_to_delete.extend(
-                ns_ref.collection(_BLOBS_SUBCOLLECTION).list_documents()
-            )
-            refs_to_delete.append(ns_ref)
-        refs_to_delete.append(thread_ref)
-        self._commit_deletes_sync(refs_to_delete)
-
-    def delete_for_runs(self, run_ids: Sequence[str]) -> None:
-        """Delete all checkpoints and writes associated with the given run IDs."""
-        if not run_ids:
-            return
-
-        unique_run_ids = list(dict.fromkeys(run_ids))
-        for thread_ref in self.client.collection(self.collection_name).list_documents():
-            for ns_ref in thread_ref.collection(
-                _NAMESPACES_SUBCOLLECTION
-            ).list_documents():
-                checkpoints_col = ns_ref.collection(_CHECKPOINTS_SUBCOLLECTION)
-                matched_refs: dict[str, Any] = {}
-                for chunk in _chunked(unique_run_ids, IN_FILTER_CHUNK_SIZE):
-                    query = checkpoints_col.where(
-                        filter=FieldFilter("run_id", "in", list(chunk))
-                    )
-                    for snap in query.stream():
-                        matched_refs[snap.id] = snap.reference
-
-                if not matched_refs:
-                    continue
-
-                refs_to_delete: List[Any] = []
-                for cp_ref in matched_refs.values():
-                    refs_to_delete.extend(
-                        cp_ref.collection(_WRITES_SUBCOLLECTION).list_documents()
-                    )
-                    refs_to_delete.append(cp_ref)
-                self._commit_deletes_sync(refs_to_delete)
-
-                remaining_dicts = [
-                    snap.to_dict() or {} for snap in checkpoints_col.stream()
-                ]
-                self._prune_unreferenced_blobs_sync(ns_ref, remaining_dicts)
-
-    def copy_thread(self, source_thread_id: str, target_thread_id: str) -> None:
-        """Copy all checkpoints, blobs, and writes to a target thread ID."""
-        if source_thread_id == target_thread_id:
-            return
-
-        src_thread_ref = self._thread_ref(self.client, source_thread_id)
-        dst_thread_ref = self._thread_ref(self.client, target_thread_id)
-        src_namespaces = list(
-            src_thread_ref.collection(_NAMESPACES_SUBCOLLECTION).list_documents()
-        )
-        if not src_namespaces:
-            return
-
-        ops: List[Tuple[Any, dict[str, Any], bool]] = [
-            (dst_thread_ref, {"thread_id": target_thread_id}, True)
-        ]
-        for src_ns_ref in src_namespaces:
-            dst_ns_ref = dst_thread_ref.collection(_NAMESPACES_SUBCOLLECTION).document(
-                src_ns_ref.id
-            )
-            src_ns_snap = src_ns_ref.get()
-            if src_ns_snap.exists:
-                ns_data = dict(src_ns_snap.to_dict() or {})
-                ns_data["thread_id"] = target_thread_id
-                ops.append((dst_ns_ref, ns_data, True))
-
-            for blob_snap in src_ns_ref.collection(_BLOBS_SUBCOLLECTION).stream():
-                ops.append(
-                    (
-                        dst_ns_ref.collection(_BLOBS_SUBCOLLECTION).document(
-                            blob_snap.id
-                        ),
-                        dict(blob_snap.to_dict() or {}),
-                        False,
-                    )
-                )
-
-            for cp_snap in src_ns_ref.collection(_CHECKPOINTS_SUBCOLLECTION).stream():
-                cp_data = dict(cp_snap.to_dict() or {})
-                cp_data["thread_id"] = target_thread_id
-                dst_cp_ref = dst_ns_ref.collection(_CHECKPOINTS_SUBCOLLECTION).document(
-                    cp_snap.id
-                )
-                ops.append((dst_cp_ref, cp_data, False))
-
-                for write_snap in cp_snap.reference.collection(
-                    _WRITES_SUBCOLLECTION
-                ).stream():
-                    ops.append(
-                        (
-                            dst_cp_ref.collection(_WRITES_SUBCOLLECTION).document(
-                                write_snap.id
-                            ),
-                            dict(write_snap.to_dict() or {}),
-                            False,
-                        )
-                    )
-
-        self._commit_sets_sync(ops)
-
-    def prune(
-        self,
-        thread_ids: Sequence[str],
-        *,
-        strategy: str = "keep_latest",
-    ) -> None:
-        """Prune checkpoints for the given threads.
-
-        Args:
-            thread_ids: The thread IDs to prune.
-            strategy: ``"keep_latest"`` retains only the most recent checkpoint
-                per namespace; ``"delete"`` removes all checkpoints.
-        """
-        if strategy not in ("keep_latest", "delete"):
-            raise ValueError(
-                f"Unsupported prune strategy {strategy!r}; "
-                "expected 'keep_latest' or 'delete'."
-            )
-        if not thread_ids:
-            return
-
-        if strategy == "delete":
-            for thread_id in thread_ids:
-                self.delete_thread(thread_id)
-            return
-
-        for thread_id in thread_ids:
-            thread_ref = self._thread_ref(self.client, thread_id)
-            for ns_ref in thread_ref.collection(
-                _NAMESPACES_SUBCOLLECTION
-            ).list_documents():
-                checkpoints = list(
-                    ns_ref.collection(_CHECKPOINTS_SUBCOLLECTION)
-                    .order_by("checkpoint_id", direction=firestore.Query.DESCENDING)
-                    .stream()
-                )
-                if len(checkpoints) <= 1:
-                    continue
-
-                latest_dict = checkpoints[0].to_dict() or {}
-                refs_to_delete: List[Any] = []
-                for stale_cp in checkpoints[1:]:
-                    refs_to_delete.extend(
-                        stale_cp.reference.collection(
-                            _WRITES_SUBCOLLECTION
-                        ).list_documents()
-                    )
-                    refs_to_delete.append(stale_cp.reference)
-                self._commit_deletes_sync(refs_to_delete)
-                self._prune_unreferenced_blobs_sync(ns_ref, [latest_dict])
 
     def get_next_version(self, current: Optional[str], channel: None) -> str:
         """Generate the next monotonically increasing version string."""
@@ -796,153 +576,372 @@ class FirestoreCheckpointSaver(BaseCheckpointSaver[str]):
         return f"{next_v:032}.{next_h:016}"
 
     # ------------------------------------------------------------------
-    # Asynchronous batch & helper methods
+    # Synchronous helpers
     # ------------------------------------------------------------------
 
-    async def _commit_sets_async(
-        self, ops: Sequence[Tuple[Any, dict[str, Any], bool]]
-    ) -> None:
-        for chunk in _chunked(ops, WRITE_BATCH_SIZE):
-            batch = self.async_client.batch()
-            for doc_ref, data, merge in chunk:
-                batch.set(doc_ref, data, merge=merge)
-            await batch.commit()
+    def _fetch_chunks_sync(self, refs: Sequence[Any]) -> Dict[str, bytes]:
+        if not refs:
+            return {}
+        return {
+            snap.id: (snap.to_dict() or {})["data"]
+            for snap in self.client.get_all(refs)
+            if snap.exists
+        }
 
-    async def _commit_deletes_async(self, refs: Sequence[Any]) -> None:
-        for chunk in _chunked(refs, WRITE_BATCH_SIZE):
-            batch = self.async_client.batch()
-            for doc_ref in chunk:
-                batch.delete(doc_ref)
-            await batch.commit()
-
-    async def _load_tuple_async(
-        self,
-        ns_ref: Any,
-        cp_snapshot: Any,
-        metadata: Optional[CheckpointMetadata] = None,
+    def _load_tuple_sync(
+        self, snapshot: Any, metadata: Optional[CheckpointMetadata] = None
     ) -> CheckpointTuple:
-        data = cp_snapshot.to_dict() or {}
-        checkpoint_dict = self.serde.loads_typed(
-            (data["checkpoint_type"], data["checkpoint_data"])
-        )
-        channel_versions: ChannelVersions = checkpoint_dict.get("channel_versions", {})
+        data = snapshot.to_dict() or {}
+        cp_ref = snapshot.reference
+        count = data.get("chunk_count", 0)
+        if count:
+            refs = _checkpoint_chunk_refs(cp_ref, count)
+            payload = _join_chunks(
+                refs,
+                self._fetch_chunks_sync(refs),
+                f"Checkpoint '{data['checkpoint_id']}'",
+            )
+        else:
+            payload = data["checkpoint_data"]
 
-        blob_snapshots: List[Any] = []
-        if channel_versions:
-            blobs_col = ns_ref.collection(_BLOBS_SUBCOLLECTION)
-            blob_refs = [
-                blobs_col.document(_encode_blob_id(channel, version))
-                for channel, version in channel_versions.items()
-            ]
-            blob_snapshots = [
-                snap async for snap in self.async_client.get_all(blob_refs)
-            ]
-
-        channel_values = _decode_channel_values(
-            self.serde, channel_versions, blob_snapshots
-        )
-        write_dicts = [
-            w.to_dict() or {}
-            async for w in cp_snapshot.reference.collection(
-                _WRITES_SUBCOLLECTION
-            ).stream()
+        rows = [
+            (snap.id, snap.to_dict() or {})
+            for snap in cp_ref.collection(WRITES_COLLECTION).stream()
         ]
-        pending_writes = _decode_pending_writes(self.serde, write_dicts)
+        chunk_data = self._fetch_chunks_sync(_pending_chunk_refs(cp_ref, rows))
+        pending_writes = _decode_pending_writes(self.serde, cp_ref, rows, chunk_data)
         return _build_checkpoint_tuple(
-            self.serde,
-            data,
-            checkpoint_dict,
-            channel_values,
-            pending_writes,
-            metadata=metadata,
+            self.serde, data, payload, pending_writes, metadata
         )
 
-    async def _iter_namespace_refs_async(
-        self, config: Optional[RunnableConfig]
-    ) -> List[Any]:
-        configurable = config.get("configurable", {}) if config else {}
+    def _namespace_refs_sync(self, config: Optional[RunnableConfig]) -> List[Any]:
+        configurable = (config or {}).get("configurable", {})
         thread_id = configurable.get("thread_id")
         if thread_id is None:
             refs: List[Any] = []
-            async for thread_ref in self.async_client.collection(
-                self.collection_name
-            ).list_documents():
-                async for ns_ref in thread_ref.collection(
-                    _NAMESPACES_SUBCOLLECTION
-                ).list_documents():
+            threads = self.client.collection(self.collection_name)
+            for thread_ref in threads.list_documents():
+                refs.extend(
+                    thread_ref.collection(NAMESPACES_COLLECTION).list_documents()
+                )
+            return refs
+
+        checkpoint_ns = configurable.get("checkpoint_ns")
+        if checkpoint_ns is not None:
+            return [self._namespace_ref(self.client, str(thread_id), checkpoint_ns)]
+        thread_ref = self._thread_ref(self.client, str(thread_id))
+        return list(thread_ref.collection(NAMESPACES_COLLECTION).list_documents())
+
+    def _iter_checkpoints_sync(self, checkpoints: Any) -> Iterator[Any]:
+        """Yield every checkpoint snapshot of a namespace, one page at a time."""
+        cursor: Optional[str] = None
+        while True:
+            query = _checkpoint_page_query(checkpoints, cursor, LIST_PAGE_SIZE, False)
+            page = list(query.stream())
+            yield from page
+            if len(page) < LIST_PAGE_SIZE:
+                return
+            cursor = (page[-1].to_dict() or {})["checkpoint_id"]
+
+    # ------------------------------------------------------------------
+    # Synchronous BaseCheckpointSaver methods
+    # ------------------------------------------------------------------
+
+    def get_tuple(self, config: RunnableConfig) -> Optional[CheckpointTuple]:
+        """Fetch a checkpoint, or the newest one when no ID is given."""
+        thread_id = str(config["configurable"]["thread_id"])
+        checkpoint_ns: str = config["configurable"].get("checkpoint_ns", "")
+        checkpoint_id = get_checkpoint_id(config)
+        checkpoints = self._checkpoints(self.client, thread_id, checkpoint_ns)
+
+        if checkpoint_id:
+            snapshot = checkpoints.document(_encode_doc_id(checkpoint_id)).get()
+            if not snapshot.exists:
+                return None
+            return self._load_tuple_sync(snapshot)
+
+        newest = list(_checkpoint_page_query(checkpoints, None, 1, False).stream())
+        if not newest:
+            return None
+        return self._load_tuple_sync(newest[0])
+
+    def list(
+        self,
+        config: Optional[RunnableConfig],
+        *,
+        filter: Optional[Dict[str, Any]] = None,
+        before: Optional[RunnableConfig] = None,
+        limit: Optional[int] = None,
+    ) -> Iterator[CheckpointTuple]:
+        """List checkpoints, newest first within each namespace.
+
+        `filter` is matched against checkpoint metadata on the client: every
+        checkpoint of the namespace is scanned (metadata only) and the full
+        checkpoint is fetched for matches.
+        """
+        if limit is not None and limit <= 0:
+            return
+        remaining = limit
+        target_id, before_id = _list_bounds(config, before)
+
+        for ns_ref in self._namespace_refs_sync(config):
+            checkpoints = ns_ref.collection(CHECKPOINTS_COLLECTION)
+            cursor = before_id
+            while True:
+                page_size = _page_size(filter, remaining)
+                if target_id is not None:
+                    snapshot = checkpoints.document(_encode_doc_id(target_id)).get()
+                    page = [snapshot] if snapshot.exists else []
+                else:
+                    query = _checkpoint_page_query(
+                        checkpoints, cursor, page_size, bool(filter)
+                    )
+                    page = list(query.stream())
+
+                for snapshot in page:
+                    data = snapshot.to_dict() or {}
+                    metadata = _accept(self.serde, data, before_id, filter)
+                    if metadata is None:
+                        continue
+                    if filter and target_id is None:
+                        snapshot = snapshot.reference.get()
+                        if not snapshot.exists:
+                            continue
+                    yield self._load_tuple_sync(snapshot, metadata)
+                    if remaining is not None:
+                        remaining -= 1
+                        if remaining <= 0:
+                            return
+
+                if target_id is not None or len(page) < page_size:
+                    break
+                cursor = (page[-1].to_dict() or {})["checkpoint_id"]
+
+    def put(
+        self,
+        config: RunnableConfig,
+        checkpoint: Checkpoint,
+        metadata: CheckpointMetadata,
+        new_versions: ChannelVersions,
+    ) -> RunnableConfig:
+        """Store a checkpoint together with its channel values."""
+        stored_config, ops = self._checkpoint_ops(
+            self.client, config, checkpoint, metadata
+        )
+        writer = _BatchWriter(self.client)
+        for kind, ref, data in ops:
+            writer.add(kind, ref, data)
+        writer.flush()
+        return stored_config
+
+    def put_writes(
+        self,
+        config: RunnableConfig,
+        writes: Sequence[Tuple[str, Any]],
+        task_id: str,
+        task_path: str = "",
+    ) -> None:
+        """Store a task's pending writes.
+
+        A regular write is stored once: storing it again keeps the first value.
+        Writes to the special channels (errors, interrupts, ...) are replaced.
+        """
+        if not writes:
+            return
+        entries = self._write_entries(self.client, config, writes, task_id, task_path)
+
+        writer = _BatchWriter(self.client)
+        try:
+            for write_once, write_ref, document, chunk_docs in entries:
+                kind = "create" if write_once else "set"
+                for chunk_ref, chunk in chunk_docs:
+                    writer.add(kind, chunk_ref, chunk)
+                writer.add(kind, write_ref, document)
+            writer.flush()
+            return
+        except AlreadyExists:
+            pass
+
+        # Some of these writes were stored before. Keep those and store the rest.
+        once_refs = [ref for write_once, ref, _, _ in entries if write_once]
+        stored = {snap.id for snap in self.client.get_all(once_refs) if snap.exists}
+        writer = _BatchWriter(self.client)
+        for write_once, write_ref, document, chunk_docs in entries:
+            if write_once and write_ref.id in stored:
+                continue
+            for chunk_ref, chunk in chunk_docs:
+                writer.add("set", chunk_ref, chunk)
+            writer.add("set", write_ref, document)
+        writer.flush()
+
+    def _delete_checkpoint_sync(self, writer: _BatchWriter, cp_ref: Any) -> None:
+        """Queue the deletion of a checkpoint's parts, then of its document."""
+        for name in (CHUNKS_COLLECTION, WRITES_COLLECTION):
+            for part in list(_keys_only(cp_ref.collection(name)).stream()):
+                writer.add("delete", part.reference)
+        writer.add("delete", cp_ref)
+
+    def delete_thread(self, thread_id: str) -> None:
+        """Delete every checkpoint and pending write of a thread."""
+        thread_ref = self._thread_ref(self.client, str(thread_id))
+        writer = _BatchWriter(self.client)
+        for ns_ref in list(
+            thread_ref.collection(NAMESPACES_COLLECTION).list_documents()
+        ):
+            checkpoints = ns_ref.collection(CHECKPOINTS_COLLECTION)
+            for snapshot in list(_keys_only(checkpoints).stream()):
+                self._delete_checkpoint_sync(writer, snapshot.reference)
+            writer.flush()
+            # Anything still listed belongs to a checkpoint that was never
+            # committed: chunks or writes without a checkpoint document.
+            for cp_ref in list(checkpoints.list_documents()):
+                self._delete_checkpoint_sync(writer, cp_ref)
+        writer.flush()
+
+    def copy_thread(self, source_thread_id: str, target_thread_id: str) -> None:
+        """Copy every checkpoint and pending write of a thread to another."""
+        source, target = str(source_thread_id), str(target_thread_id)
+        if source == target:
+            return
+        source_ref = self._thread_ref(self.client, source)
+        target_ref = self._thread_ref(self.client, target)
+        writer = _BatchWriter(self.client)
+        for ns_ref in list(
+            source_ref.collection(NAMESPACES_COLLECTION).list_documents()
+        ):
+            target_checkpoints = (
+                target_ref.collection(NAMESPACES_COLLECTION)
+                .document(ns_ref.id)
+                .collection(CHECKPOINTS_COLLECTION)
+            )
+            source_checkpoints = ns_ref.collection(CHECKPOINTS_COLLECTION)
+            for snapshot in self._iter_checkpoints_sync(source_checkpoints):
+                target_cp = target_checkpoints.document(snapshot.id)
+                for name in (CHUNKS_COLLECTION, WRITES_COLLECTION):
+                    for part in snapshot.reference.collection(name).stream():
+                        writer.add(
+                            "set",
+                            target_cp.collection(name).document(part.id),
+                            dict(part.to_dict() or {}),
+                        )
+                document = dict(snapshot.to_dict() or {})
+                document["thread_id"] = target
+                writer.add("set", target_cp, document)
+        writer.flush()
+
+    # ------------------------------------------------------------------
+    # Asynchronous helpers
+    # ------------------------------------------------------------------
+
+    async def _fetch_chunks_async(self, refs: Sequence[Any]) -> Dict[str, bytes]:
+        if not refs:
+            return {}
+        chunk_data: Dict[str, bytes] = {}
+        async for snap in self.async_client.get_all(refs):
+            if snap.exists:
+                chunk_data[snap.id] = (snap.to_dict() or {})["data"]
+        return chunk_data
+
+    async def _load_tuple_async(
+        self, snapshot: Any, metadata: Optional[CheckpointMetadata] = None
+    ) -> CheckpointTuple:
+        data = snapshot.to_dict() or {}
+        cp_ref = snapshot.reference
+        count = data.get("chunk_count", 0)
+        if count:
+            refs = _checkpoint_chunk_refs(cp_ref, count)
+            payload = _join_chunks(
+                refs,
+                await self._fetch_chunks_async(refs),
+                f"Checkpoint '{data['checkpoint_id']}'",
+            )
+        else:
+            payload = data["checkpoint_data"]
+
+        rows = [
+            (snap.id, snap.to_dict() or {})
+            async for snap in cp_ref.collection(WRITES_COLLECTION).stream()
+        ]
+        chunk_data = await self._fetch_chunks_async(_pending_chunk_refs(cp_ref, rows))
+        pending_writes = _decode_pending_writes(self.serde, cp_ref, rows, chunk_data)
+        return _build_checkpoint_tuple(
+            self.serde, data, payload, pending_writes, metadata
+        )
+
+    async def _namespace_refs_async(
+        self, config: Optional[RunnableConfig]
+    ) -> List[Any]:
+        configurable = (config or {}).get("configurable", {})
+        thread_id = configurable.get("thread_id")
+        if thread_id is None:
+            refs: List[Any] = []
+            threads = self.async_client.collection(self.collection_name)
+            async for thread_ref in threads.list_documents():
+                namespaces = thread_ref.collection(NAMESPACES_COLLECTION)
+                async for ns_ref in namespaces.list_documents():
                     refs.append(ns_ref)
             return refs
 
         checkpoint_ns = configurable.get("checkpoint_ns")
         if checkpoint_ns is not None:
-            return [self._namespace_ref(self.async_client, thread_id, checkpoint_ns)]
-
-        thread_ref = self._thread_ref(self.async_client, thread_id)
+            return [
+                self._namespace_ref(self.async_client, str(thread_id), checkpoint_ns)
+            ]
+        thread_ref = self._thread_ref(self.async_client, str(thread_id))
         return [
             ns_ref
             async for ns_ref in thread_ref.collection(
-                _NAMESPACES_SUBCOLLECTION
+                NAMESPACES_COLLECTION
             ).list_documents()
         ]
 
-    async def _prune_unreferenced_blobs_async(
-        self, ns_ref: Any, kept_checkpoint_dicts: Sequence[dict[str, Any]]
-    ) -> None:
-        referenced = _referenced_blob_ids(self.serde, kept_checkpoint_dicts)
-        stale_blob_refs = [
-            blob_ref
-            async for blob_ref in ns_ref.collection(
-                _BLOBS_SUBCOLLECTION
-            ).list_documents()
-            if blob_ref.id not in referenced
-        ]
-        await self._commit_deletes_async(stale_blob_refs)
+    async def _iter_checkpoints_async(self, checkpoints: Any) -> AsyncIterator[Any]:
+        """Yield every checkpoint snapshot of a namespace, one page at a time."""
+        cursor: Optional[str] = None
+        while True:
+            query = _checkpoint_page_query(checkpoints, cursor, LIST_PAGE_SIZE, False)
+            page = [snapshot async for snapshot in query.stream()]
+            for snapshot in page:
+                yield snapshot
+            if len(page) < LIST_PAGE_SIZE:
+                return
+            cursor = (page[-1].to_dict() or {})["checkpoint_id"]
 
     # ------------------------------------------------------------------
     # Asynchronous BaseCheckpointSaver methods
     # ------------------------------------------------------------------
 
     async def aget_tuple(self, config: RunnableConfig) -> Optional[CheckpointTuple]:
-        """Asynchronously fetch a checkpoint tuple from Firestore."""
+        """Fetch a checkpoint, or the newest one when no ID is given."""
         if self._use_sync_in_thread():
             return await asyncio.to_thread(self.get_tuple, config)
 
-        thread_id: str = config["configurable"]["thread_id"]
+        thread_id = str(config["configurable"]["thread_id"])
         checkpoint_ns: str = config["configurable"].get("checkpoint_ns", "")
         checkpoint_id = get_checkpoint_id(config)
-
-        ns_ref = self._namespace_ref(self.async_client, thread_id, checkpoint_ns)
-        checkpoints_col = ns_ref.collection(_CHECKPOINTS_SUBCOLLECTION)
+        checkpoints = self._checkpoints(self.async_client, thread_id, checkpoint_ns)
 
         if checkpoint_id:
-            snapshot = await checkpoints_col.document(
-                _encode_doc_id(checkpoint_id)
-            ).get()
+            snapshot = await checkpoints.document(_encode_doc_id(checkpoint_id)).get()
             if not snapshot.exists:
                 return None
-            return await self._load_tuple_async(ns_ref, snapshot)
+            return await self._load_tuple_async(snapshot)
 
-        snapshots = [
-            snap
-            async for snap in checkpoints_col.order_by(
-                "checkpoint_id", direction=firestore.Query.DESCENDING
-            )
-            .limit(1)
-            .stream()
-        ]
-        if not snapshots:
+        query = _checkpoint_page_query(checkpoints, None, 1, False)
+        newest = [snapshot async for snapshot in query.stream()]
+        if not newest:
             return None
-        return await self._load_tuple_async(ns_ref, snapshots[0])
+        return await self._load_tuple_async(newest[0])
 
     async def alist(
         self,
         config: Optional[RunnableConfig],
         *,
-        filter: Optional[dict[str, Any]] = None,
+        filter: Optional[Dict[str, Any]] = None,
         before: Optional[RunnableConfig] = None,
         limit: Optional[int] = None,
     ) -> AsyncIterator[CheckpointTuple]:
-        """Asynchronously list checkpoints matching the criteria, newest first."""
+        """List checkpoints, newest first within each namespace."""
         if self._use_sync_in_thread():
             items = await asyncio.to_thread(
                 lambda: list(
@@ -955,48 +954,43 @@ class FirestoreCheckpointSaver(BaseCheckpointSaver[str]):
 
         if limit is not None and limit <= 0:
             return
-
         remaining = limit
-        config_checkpoint_id = (
-            get_checkpoint_id(config) if config and "configurable" in config else None
-        )
-        before_id = (
-            get_checkpoint_id(before) if before and "configurable" in before else None
-        )
+        target_id, before_id = _list_bounds(config, before)
 
-        for ns_ref in await self._iter_namespace_refs_async(config):
-            checkpoints_col = ns_ref.collection(_CHECKPOINTS_SUBCOLLECTION)
-            if config_checkpoint_id is not None:
-                snap = await checkpoints_col.document(
-                    _encode_doc_id(config_checkpoint_id)
-                ).get()
-                docs = [snap] if snap.exists else []
-            else:
-                query = checkpoints_col.order_by(
-                    "checkpoint_id", direction=firestore.Query.DESCENDING
-                )
-                if before_id is not None:
-                    query = query.where(
-                        filter=FieldFilter("checkpoint_id", "<", before_id)
+        for ns_ref in await self._namespace_refs_async(config):
+            checkpoints = ns_ref.collection(CHECKPOINTS_COLLECTION)
+            cursor = before_id
+            while True:
+                page_size = _page_size(filter, remaining)
+                if target_id is not None:
+                    snapshot = await checkpoints.document(
+                        _encode_doc_id(target_id)
+                    ).get()
+                    page = [snapshot] if snapshot.exists else []
+                else:
+                    query = _checkpoint_page_query(
+                        checkpoints, cursor, page_size, bool(filter)
                     )
-                if not filter and remaining is not None:
-                    query = query.limit(remaining)
-                docs = [snap async for snap in query.stream()]
+                    page = [snapshot async for snapshot in query.stream()]
 
-            for snap in docs:
-                data = snap.to_dict() or {}
-                if before_id is not None and data["checkpoint_id"] >= before_id:
-                    continue
-                metadata: CheckpointMetadata = self.serde.loads_typed(
-                    (data["metadata_type"], data["metadata_data"])
-                )
-                if not _matches_metadata_filter(metadata, filter):
-                    continue
-                yield await self._load_tuple_async(ns_ref, snap, metadata=metadata)
-                if remaining is not None:
-                    remaining -= 1
-                    if remaining <= 0:
-                        return
+                for snapshot in page:
+                    data = snapshot.to_dict() or {}
+                    metadata = _accept(self.serde, data, before_id, filter)
+                    if metadata is None:
+                        continue
+                    if filter and target_id is None:
+                        snapshot = await snapshot.reference.get()
+                        if not snapshot.exists:
+                            continue
+                    yield await self._load_tuple_async(snapshot, metadata)
+                    if remaining is not None:
+                        remaining -= 1
+                        if remaining <= 0:
+                            return
+
+                if target_id is not None or len(page) < page_size:
+                    break
+                cursor = (page[-1].to_dict() or {})["checkpoint_id"]
 
     async def aput(
         self,
@@ -1005,16 +999,19 @@ class FirestoreCheckpointSaver(BaseCheckpointSaver[str]):
         metadata: CheckpointMetadata,
         new_versions: ChannelVersions,
     ) -> RunnableConfig:
-        """Asynchronously store a checkpoint and its channel blobs."""
+        """Store a checkpoint together with its channel values."""
         if self._use_sync_in_thread():
             return await asyncio.to_thread(
                 self.put, config, checkpoint, metadata, new_versions
             )
 
-        stored_config, ops = self._prepare_put_ops(
-            self.async_client, config, checkpoint, metadata, new_versions
+        stored_config, ops = self._checkpoint_ops(
+            self.async_client, config, checkpoint, metadata
         )
-        await self._commit_sets_async(ops)
+        writer = _AsyncBatchWriter(self.async_client)
+        for kind, ref, data in ops:
+            await writer.add(kind, ref, data)
+        await writer.flush()
         return stored_config
 
     async def aput_writes(
@@ -1024,216 +1021,106 @@ class FirestoreCheckpointSaver(BaseCheckpointSaver[str]):
         task_id: str,
         task_path: str = "",
     ) -> None:
-        """Asynchronously store pending writes linked to a checkpoint."""
+        """Store a task's pending writes; see `put_writes`."""
         if self._use_sync_in_thread():
             await asyncio.to_thread(self.put_writes, config, writes, task_id, task_path)
             return
 
         if not writes:
             return
-
-        entries = self._prepare_write_entries(
+        entries = self._write_entries(
             self.async_client, config, writes, task_id, task_path
         )
-        regular_refs = [ref for write_idx, ref, _ in entries if write_idx >= 0]
-        existing_ids: set[str] = set()
-        if regular_refs:
-            async for snap in self.async_client.get_all(regular_refs):
-                if snap.exists:
-                    existing_ids.add(snap.id)
 
-        ops: List[Tuple[Any, dict[str, Any], bool]] = []
-        for write_idx, write_ref, data in entries:
-            if write_idx >= 0 and write_ref.id in existing_ids:
+        writer = _AsyncBatchWriter(self.async_client)
+        try:
+            for write_once, write_ref, document, chunk_docs in entries:
+                kind = "create" if write_once else "set"
+                for chunk_ref, chunk in chunk_docs:
+                    await writer.add(kind, chunk_ref, chunk)
+                await writer.add(kind, write_ref, document)
+            await writer.flush()
+            return
+        except AlreadyExists:
+            pass
+
+        once_refs = [ref for write_once, ref, _, _ in entries if write_once]
+        stored = set()
+        async for snap in self.async_client.get_all(once_refs):
+            if snap.exists:
+                stored.add(snap.id)
+        writer = _AsyncBatchWriter(self.async_client)
+        for write_once, write_ref, document, chunk_docs in entries:
+            if write_once and write_ref.id in stored:
                 continue
-            ops.append((write_ref, data, False))
-        await self._commit_sets_async(ops)
+            for chunk_ref, chunk in chunk_docs:
+                await writer.add("set", chunk_ref, chunk)
+            await writer.add("set", write_ref, document)
+        await writer.flush()
+
+    async def _delete_checkpoint_async(
+        self, writer: _AsyncBatchWriter, cp_ref: Any
+    ) -> None:
+        """Queue the deletion of a checkpoint's parts, then of its document."""
+        for name in (CHUNKS_COLLECTION, WRITES_COLLECTION):
+            parts = _keys_only(cp_ref.collection(name))
+            for part in [part async for part in parts.stream()]:
+                await writer.add("delete", part.reference)
+        await writer.add("delete", cp_ref)
 
     async def adelete_thread(self, thread_id: str) -> None:
-        """Asynchronously delete all checkpoints, blobs, and writes for a thread."""
+        """Delete every checkpoint and pending write of a thread."""
         if self._use_sync_in_thread():
             await asyncio.to_thread(self.delete_thread, thread_id)
             return
 
-        thread_ref = self._thread_ref(self.async_client, thread_id)
-        refs_to_delete: List[Any] = []
-        async for ns_ref in thread_ref.collection(
-            _NAMESPACES_SUBCOLLECTION
-        ).list_documents():
-            async for cp_ref in ns_ref.collection(
-                _CHECKPOINTS_SUBCOLLECTION
-            ).list_documents():
-                async for write_ref in cp_ref.collection(
-                    _WRITES_SUBCOLLECTION
-                ).list_documents():
-                    refs_to_delete.append(write_ref)
-                refs_to_delete.append(cp_ref)
-            async for blob_ref in ns_ref.collection(
-                _BLOBS_SUBCOLLECTION
-            ).list_documents():
-                refs_to_delete.append(blob_ref)
-            refs_to_delete.append(ns_ref)
-        refs_to_delete.append(thread_ref)
-        await self._commit_deletes_async(refs_to_delete)
-
-    async def adelete_for_runs(self, run_ids: Sequence[str]) -> None:
-        """Asynchronously delete all checkpoints and writes for the given runs."""
-        if self._use_sync_in_thread():
-            await asyncio.to_thread(self.delete_for_runs, run_ids)
-            return
-
-        if not run_ids:
-            return
-
-        unique_run_ids = list(dict.fromkeys(run_ids))
-        async for thread_ref in self.async_client.collection(
-            self.collection_name
-        ).list_documents():
-            async for ns_ref in thread_ref.collection(
-                _NAMESPACES_SUBCOLLECTION
-            ).list_documents():
-                checkpoints_col = ns_ref.collection(_CHECKPOINTS_SUBCOLLECTION)
-                matched_refs: dict[str, Any] = {}
-                for chunk in _chunked(unique_run_ids, IN_FILTER_CHUNK_SIZE):
-                    query = checkpoints_col.where(
-                        filter=FieldFilter("run_id", "in", list(chunk))
-                    )
-                    async for snap in query.stream():
-                        matched_refs[snap.id] = snap.reference
-
-                if not matched_refs:
-                    continue
-
-                refs_to_delete: List[Any] = []
-                for cp_ref in matched_refs.values():
-                    async for write_ref in cp_ref.collection(
-                        _WRITES_SUBCOLLECTION
-                    ).list_documents():
-                        refs_to_delete.append(write_ref)
-                    refs_to_delete.append(cp_ref)
-                await self._commit_deletes_async(refs_to_delete)
-
-                remaining_dicts = [
-                    snap.to_dict() or {} async for snap in checkpoints_col.stream()
-                ]
-                await self._prune_unreferenced_blobs_async(ns_ref, remaining_dicts)
+        thread_ref = self._thread_ref(self.async_client, str(thread_id))
+        writer = _AsyncBatchWriter(self.async_client)
+        namespaces = thread_ref.collection(NAMESPACES_COLLECTION)
+        for ns_ref in [ref async for ref in namespaces.list_documents()]:
+            checkpoints = ns_ref.collection(CHECKPOINTS_COLLECTION)
+            stored = [snap async for snap in _keys_only(checkpoints).stream()]
+            for snapshot in stored:
+                await self._delete_checkpoint_async(writer, snapshot.reference)
+            await writer.flush()
+            # Anything still listed belongs to a checkpoint that was never
+            # committed: chunks or writes without a checkpoint document.
+            for cp_ref in [ref async for ref in checkpoints.list_documents()]:
+                await self._delete_checkpoint_async(writer, cp_ref)
+        await writer.flush()
 
     async def acopy_thread(self, source_thread_id: str, target_thread_id: str) -> None:
-        """Asynchronously copy all checkpoints, blobs, and writes to a target thread."""
+        """Copy every checkpoint and pending write of a thread to another."""
         if self._use_sync_in_thread():
             await asyncio.to_thread(
                 self.copy_thread, source_thread_id, target_thread_id
             )
             return
 
-        if source_thread_id == target_thread_id:
+        source, target = str(source_thread_id), str(target_thread_id)
+        if source == target:
             return
-
-        src_thread_ref = self._thread_ref(self.async_client, source_thread_id)
-        dst_thread_ref = self._thread_ref(self.async_client, target_thread_id)
-        src_namespaces = [
-            ns_ref
-            async for ns_ref in src_thread_ref.collection(
-                _NAMESPACES_SUBCOLLECTION
-            ).list_documents()
-        ]
-        if not src_namespaces:
-            return
-
-        ops: List[Tuple[Any, dict[str, Any], bool]] = [
-            (dst_thread_ref, {"thread_id": target_thread_id}, True)
-        ]
-        for src_ns_ref in src_namespaces:
-            dst_ns_ref = dst_thread_ref.collection(_NAMESPACES_SUBCOLLECTION).document(
-                src_ns_ref.id
+        source_ref = self._thread_ref(self.async_client, source)
+        target_ref = self._thread_ref(self.async_client, target)
+        writer = _AsyncBatchWriter(self.async_client)
+        namespaces = source_ref.collection(NAMESPACES_COLLECTION)
+        for ns_ref in [ref async for ref in namespaces.list_documents()]:
+            target_checkpoints = (
+                target_ref.collection(NAMESPACES_COLLECTION)
+                .document(ns_ref.id)
+                .collection(CHECKPOINTS_COLLECTION)
             )
-            src_ns_snap = await src_ns_ref.get()
-            if src_ns_snap.exists:
-                ns_data = dict(src_ns_snap.to_dict() or {})
-                ns_data["thread_id"] = target_thread_id
-                ops.append((dst_ns_ref, ns_data, True))
-
-            async for blob_snap in src_ns_ref.collection(_BLOBS_SUBCOLLECTION).stream():
-                ops.append(
-                    (
-                        dst_ns_ref.collection(_BLOBS_SUBCOLLECTION).document(
-                            blob_snap.id
-                        ),
-                        dict(blob_snap.to_dict() or {}),
-                        False,
-                    )
-                )
-
-            async for cp_snap in src_ns_ref.collection(
-                _CHECKPOINTS_SUBCOLLECTION
-            ).stream():
-                cp_data = dict(cp_snap.to_dict() or {})
-                cp_data["thread_id"] = target_thread_id
-                dst_cp_ref = dst_ns_ref.collection(_CHECKPOINTS_SUBCOLLECTION).document(
-                    cp_snap.id
-                )
-                ops.append((dst_cp_ref, cp_data, False))
-
-                async for write_snap in cp_snap.reference.collection(
-                    _WRITES_SUBCOLLECTION
-                ).stream():
-                    ops.append(
-                        (
-                            dst_cp_ref.collection(_WRITES_SUBCOLLECTION).document(
-                                write_snap.id
-                            ),
-                            dict(write_snap.to_dict() or {}),
-                            False,
+            source_checkpoints = ns_ref.collection(CHECKPOINTS_COLLECTION)
+            async for snapshot in self._iter_checkpoints_async(source_checkpoints):
+                target_cp = target_checkpoints.document(snapshot.id)
+                for name in (CHUNKS_COLLECTION, WRITES_COLLECTION):
+                    async for part in snapshot.reference.collection(name).stream():
+                        await writer.add(
+                            "set",
+                            target_cp.collection(name).document(part.id),
+                            dict(part.to_dict() or {}),
                         )
-                    )
-
-        await self._commit_sets_async(ops)
-
-    async def aprune(
-        self,
-        thread_ids: Sequence[str],
-        *,
-        strategy: str = "keep_latest",
-    ) -> None:
-        """Asynchronously prune checkpoints for the given threads."""
-        if self._use_sync_in_thread():
-            await asyncio.to_thread(self.prune, thread_ids, strategy=strategy)
-            return
-
-        if strategy not in ("keep_latest", "delete"):
-            raise ValueError(
-                f"Unsupported prune strategy {strategy!r}; "
-                "expected 'keep_latest' or 'delete'."
-            )
-        if not thread_ids:
-            return
-
-        if strategy == "delete":
-            for thread_id in thread_ids:
-                await self.adelete_thread(thread_id)
-            return
-
-        for thread_id in thread_ids:
-            thread_ref = self._thread_ref(self.async_client, thread_id)
-            async for ns_ref in thread_ref.collection(
-                _NAMESPACES_SUBCOLLECTION
-            ).list_documents():
-                checkpoints = [
-                    snap
-                    async for snap in ns_ref.collection(_CHECKPOINTS_SUBCOLLECTION)
-                    .order_by("checkpoint_id", direction=firestore.Query.DESCENDING)
-                    .stream()
-                ]
-                if len(checkpoints) <= 1:
-                    continue
-
-                latest_dict = checkpoints[0].to_dict() or {}
-                refs_to_delete: List[Any] = []
-                for stale_cp in checkpoints[1:]:
-                    async for write_ref in stale_cp.reference.collection(
-                        _WRITES_SUBCOLLECTION
-                    ).list_documents():
-                        refs_to_delete.append(write_ref)
-                    refs_to_delete.append(stale_cp.reference)
-                await self._commit_deletes_async(refs_to_delete)
-                await self._prune_unreferenced_blobs_async(ns_ref, [latest_dict])
+                document = dict(snapshot.to_dict() or {})
+                document["thread_id"] = target
+                await writer.add("set", target_cp, document)
+        await writer.flush()

@@ -12,19 +12,33 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+"""Unit tests for FirestoreCheckpointSaver against the in-memory fake.
+
+Each behaviour test runs twice, once through the synchronous methods and once
+through the asynchronous ones.
+"""
+
 from __future__ import annotations
 
-import copy
+import asyncio
 import sys
-from collections.abc import AsyncIterator, Iterable, Iterator, Sequence
-from types import SimpleNamespace
-from typing import Any, Optional
+import uuid
+from collections.abc import AsyncIterator
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 from unittest.mock import patch
-from uuid import uuid4
 
 import pytest
-from google.cloud import firestore  # type: ignore
-from langgraph.checkpoint.base import ChannelVersions, Checkpoint, CheckpointMetadata
+from fake_firestore import (
+    MAX_DOCUMENT_BYTES,
+    MAX_REQUEST_BYTES,
+    FakeAsyncClient,
+    FakeClient,
+    FakeFirestore,
+    document_size,
+)
+from google.api_core.exceptions import InvalidArgument, ResourceExhausted
+from langchain_core.runnables import RunnableConfig
+from langgraph.checkpoint.base import Checkpoint, CheckpointMetadata, CheckpointTuple
 from langgraph.checkpoint.conformance import (  # type: ignore[import-untyped]
     checkpointer_test,
     validate,
@@ -38,756 +52,706 @@ from langchain_google_firestore.common import (
     client_with_user_agent,
 )
 from langchain_google_firestore.langgraph_checkpoint import (
+    CHECKPOINTS_COLLECTION,
+    CHUNKS_COLLECTION,
     DEFAULT_COLLECTION,
-    IN_FILTER_CHUNK_SIZE,
+    LIST_PAGE_SIZE,
+    NAMESPACES_COLLECTION,
     USER_AGENT,
     WRITE_BATCH_SIZE,
-    _encode_blob_id,
+    WRITES_COLLECTION,
     _encode_doc_id,
+    _encode_write_id,
 )
 
-# ---------------------------------------------------------------------------
-# In-memory fake Firestore Client & AsyncClient for deterministic unit tests
-# ---------------------------------------------------------------------------
+Path = Tuple[str, ...]
 
 
-class _InMemoryFirestoreStore:
-    """Minimal hierarchical key-value backing store mirroring Firestore semantics."""
-
-    def __init__(self) -> None:
-        self.docs: dict[tuple[str, ...], dict[str, Any]] = {}
-
-    def set_doc(
-        self, path: tuple[str, ...], data: dict[str, Any], merge: bool = False
-    ) -> None:
-        if merge and path in self.docs:
-            updated = copy.deepcopy(self.docs[path])
-            updated.update(copy.deepcopy(data))
-            self.docs[path] = updated
-        else:
-            self.docs[path] = copy.deepcopy(data)
-
-    def delete_doc(self, path: tuple[str, ...]) -> None:
-        self.docs.pop(path, None)
-
-    def get_doc(self, path: tuple[str, ...]) -> Optional[dict[str, Any]]:
-        data = self.docs.get(path)
-        return copy.deepcopy(data) if data is not None else None
-
-    def list_doc_ids(self, col_path: tuple[str, ...]) -> list[str]:
-        """Return both existing and phantom parent document IDs in col_path."""
-        depth = len(col_path)
-        ids: set[str] = set()
-        for doc_path in self.docs:
-            if len(doc_path) > depth and doc_path[:depth] == col_path:
-                ids.add(doc_path[depth])
-        return sorted(ids)
-
-    def query_docs(
-        self,
-        col_path: tuple[str, ...],
-        filters: Sequence[Any],
-        order_by: Optional[tuple[str, str]],
-        limit: Optional[int],
-    ) -> list[tuple[tuple[str, ...], dict[str, Any]]]:
-        depth = len(col_path)
-        results: list[tuple[tuple[str, ...], dict[str, Any]]] = []
-        for doc_path, data in self.docs.items():
-            if len(doc_path) != depth + 1 or doc_path[:depth] != col_path:
-                continue
-            if not _matches_field_filters(data, filters):
-                continue
-            results.append((doc_path, copy.deepcopy(data)))
-
-        if order_by is not None:
-            field, direction = order_by
-            reverse = direction == firestore.Query.DESCENDING
-            results.sort(key=lambda item: str(item[1].get(field, "")), reverse=reverse)
-        else:
-            results.sort(key=lambda item: item[0][-1])
-
-        if limit is not None:
-            results = results[:limit]
-        return results
-
-
-def _matches_field_filters(data: dict[str, Any], filters: Sequence[Any]) -> bool:
-    for flt in filters:
-        val = data.get(flt.field_path)
-        op = flt.op_string
-        target = flt.value
-        if op == "<":
-            if val is None or not (val < target):
-                return False
-        elif op == "in":
-            if val not in target:
-                return False
-        elif op == "==":
-            if val != target:
-                return False
-        else:
-            raise NotImplementedError(f"Unsupported filter operator: {op}")
-    return True
-
-
-class _FakeSnapshot:
-    def __init__(
-        self, reference: Any, data: Optional[dict[str, Any]], exists: bool
-    ) -> None:
-        self.reference = reference
-        self.id = reference.id
-        self._data = data
-        self.exists = exists
-
-    def to_dict(self) -> Optional[dict[str, Any]]:
-        return copy.deepcopy(self._data) if self._data is not None else None
-
-
-class _FakeSyncBatch:
-    def __init__(self, store: _InMemoryFirestoreStore) -> None:
-        self._store = store
-        self._ops: list[tuple[str, tuple[str, ...], Optional[dict[str, Any]], bool]] = (
-            []
-        )
-
-    def set(self, ref: _FakeSyncDocRef, data: dict[str, Any], merge: bool = False):
-        self._ops.append(("set", ref._path, data, merge))
-
-    def delete(self, ref: _FakeSyncDocRef) -> None:
-        self._ops.append(("delete", ref._path, None, False))
-
-    def commit(self) -> None:
-        assert len(self._ops) <= WRITE_BATCH_SIZE
-        for kind, path, data, merge in self._ops:
-            if kind == "set" and data is not None:
-                self._store.set_doc(path, data, merge=merge)
-            elif kind == "delete":
-                self._store.delete_doc(path)
-        self._ops.clear()
-
-
-class _FakeSyncQuery:
-    def __init__(
-        self,
-        store: _InMemoryFirestoreStore,
-        col_path: tuple[str, ...],
-        filters: Sequence[Any] = (),
-        order_by: Optional[tuple[str, str]] = None,
-        limit_val: Optional[int] = None,
-    ) -> None:
-        self._store = store
-        self._col_path = col_path
-        self._filters = list(filters)
-        self._order_by = order_by
-        self._limit = limit_val
-
-    def where(self, *, filter: Any) -> _FakeSyncQuery:
-        return _FakeSyncQuery(
-            self._store,
-            self._col_path,
-            filters=[*self._filters, filter],
-            order_by=self._order_by,
-            limit_val=self._limit,
-        )
-
-    def order_by(
-        self, field: str, direction: str = firestore.Query.ASCENDING
-    ) -> _FakeSyncQuery:
-        return _FakeSyncQuery(
-            self._store,
-            self._col_path,
-            filters=self._filters,
-            order_by=(field, direction),
-            limit_val=self._limit,
-        )
-
-    def limit(self, count: int) -> _FakeSyncQuery:
-        return _FakeSyncQuery(
-            self._store,
-            self._col_path,
-            filters=self._filters,
-            order_by=self._order_by,
-            limit_val=count,
-        )
-
-    def stream(self) -> Iterator[_FakeSnapshot]:
-        for path, data in self._store.query_docs(
-            self._col_path, self._filters, self._order_by, self._limit
-        ):
-            yield _FakeSnapshot(_FakeSyncDocRef(self._store, path), data, True)
-
-
-class _FakeSyncCollectionRef(_FakeSyncQuery):
-    def document(self, doc_id: str) -> _FakeSyncDocRef:
-        return _FakeSyncDocRef(self._store, (*self._col_path, doc_id))
-
-    def list_documents(self) -> Iterator[_FakeSyncDocRef]:
-        for doc_id in self._store.list_doc_ids(self._col_path):
-            yield _FakeSyncDocRef(self._store, (*self._col_path, doc_id))
-
-
-class _FakeSyncDocRef:
-    def __init__(self, store: _InMemoryFirestoreStore, path: tuple[str, ...]) -> None:
-        self._store = store
-        self._path = path
-        self.id = path[-1]
-
-    def collection(self, name: str) -> _FakeSyncCollectionRef:
-        return _FakeSyncCollectionRef(self._store, (*self._path, name))
-
-    def get(self) -> _FakeSnapshot:
-        data = self._store.get_doc(self._path)
-        return _FakeSnapshot(self, data, data is not None)
-
-
-class _FakeSyncClient:
-    def __init__(
-        self,
-        store: Optional[_InMemoryFirestoreStore] = None,
-        user_agent: str = "",
-    ) -> None:
-        self._store = store if store is not None else _InMemoryFirestoreStore()
-        self._client_info = SimpleNamespace(user_agent=user_agent)
-
-    def collection(self, name: str) -> _FakeSyncCollectionRef:
-        return _FakeSyncCollectionRef(self._store, tuple(name.split("/")))
-
-    def batch(self) -> _FakeSyncBatch:
-        return _FakeSyncBatch(self._store)
-
-    def get_all(self, refs: Iterable[_FakeSyncDocRef]) -> Iterator[_FakeSnapshot]:
-        for ref in refs:
-            yield ref.get()
-
-
-class _FakeAsyncBatch:
-    def __init__(self, store: _InMemoryFirestoreStore) -> None:
-        self._sync = _FakeSyncBatch(store)
-
-    def set(self, ref: _FakeAsyncDocRef, data: dict[str, Any], merge: bool = False):
-        self._sync._ops.append(("set", ref._path, data, merge))
-
-    def delete(self, ref: _FakeAsyncDocRef) -> None:
-        self._sync._ops.append(("delete", ref._path, None, False))
-
-    async def commit(self) -> None:
-        self._sync.commit()
-
-
-class _FakeAsyncQuery:
-    def __init__(
-        self,
-        store: _InMemoryFirestoreStore,
-        col_path: tuple[str, ...],
-        filters: Sequence[Any] = (),
-        order_by: Optional[tuple[str, str]] = None,
-        limit_val: Optional[int] = None,
-    ) -> None:
-        self._store = store
-        self._col_path = col_path
-        self._filters = list(filters)
-        self._order_by = order_by
-        self._limit = limit_val
-
-    def where(self, *, filter: Any) -> _FakeAsyncQuery:
-        return _FakeAsyncQuery(
-            self._store,
-            self._col_path,
-            filters=[*self._filters, filter],
-            order_by=self._order_by,
-            limit_val=self._limit,
-        )
-
-    def order_by(
-        self, field: str, direction: str = firestore.Query.ASCENDING
-    ) -> _FakeAsyncQuery:
-        return _FakeAsyncQuery(
-            self._store,
-            self._col_path,
-            filters=self._filters,
-            order_by=(field, direction),
-            limit_val=self._limit,
-        )
-
-    def limit(self, count: int) -> _FakeAsyncQuery:
-        return _FakeAsyncQuery(
-            self._store,
-            self._col_path,
-            filters=self._filters,
-            order_by=self._order_by,
-            limit_val=count,
-        )
-
-    async def stream(self) -> AsyncIterator[_FakeSnapshot]:
-        for path, data in self._store.query_docs(
-            self._col_path, self._filters, self._order_by, self._limit
-        ):
-            yield _FakeSnapshot(_FakeAsyncDocRef(self._store, path), data, True)
-
-
-class _FakeAsyncCollectionRef(_FakeAsyncQuery):
-    def document(self, doc_id: str) -> _FakeAsyncDocRef:
-        return _FakeAsyncDocRef(self._store, (*self._col_path, doc_id))
-
-    async def list_documents(self) -> AsyncIterator[_FakeAsyncDocRef]:
-        for doc_id in self._store.list_doc_ids(self._col_path):
-            yield _FakeAsyncDocRef(self._store, (*self._col_path, doc_id))
-
-
-class _FakeAsyncDocRef:
-    def __init__(self, store: _InMemoryFirestoreStore, path: tuple[str, ...]) -> None:
-        self._store = store
-        self._path = path
-        self.id = path[-1]
-
-    def collection(self, name: str) -> _FakeAsyncCollectionRef:
-        return _FakeAsyncCollectionRef(self._store, (*self._path, name))
-
-    async def get(self) -> _FakeSnapshot:
-        data = self._store.get_doc(self._path)
-        return _FakeSnapshot(self, data, data is not None)
-
-
-class _FakeAsyncClient:
-    def __init__(
-        self,
-        store: Optional[_InMemoryFirestoreStore] = None,
-        user_agent: str = "",
-    ) -> None:
-        self._store = store if store is not None else _InMemoryFirestoreStore()
-        self._client_info = SimpleNamespace(user_agent=user_agent)
-
-    def collection(self, name: str) -> _FakeAsyncCollectionRef:
-        return _FakeAsyncCollectionRef(self._store, tuple(name.split("/")))
-
-    def batch(self) -> _FakeAsyncBatch:
-        return _FakeAsyncBatch(self._store)
-
-    async def get_all(
-        self, refs: Iterable[_FakeAsyncDocRef]
-    ) -> AsyncIterator[_FakeSnapshot]:
-        for ref in refs:
-            yield await ref.get()
-
-
-def _make_checkpoint(
-    cp_id: str,
-    channel_values: Optional[dict[str, Any]] = None,
-    channel_versions: Optional[ChannelVersions] = None,
-) -> Checkpoint:
+def _checkpoint(cp_id: str, values: Optional[Dict[str, Any]] = None) -> Checkpoint:
+    values = values or {}
     return {
         "v": 1,
         "id": cp_id,
         "ts": "2026-01-01T00:00:00+00:00",
-        "channel_values": channel_values or {},
-        "channel_versions": channel_versions or {},
+        "channel_values": values,
+        "channel_versions": {name: 1 for name in values},
         "versions_seen": {},
         "updated_channels": None,
     }
 
 
-def _make_metadata(**kwargs: Any) -> CheckpointMetadata:
-    base: dict[str, Any] = {"source": "loop", "step": 0, "parents": {}}
-    base.update(kwargs)
-    return base  # type: ignore[return-value]
+def _metadata(**extra: Any) -> CheckpointMetadata:
+    metadata: Dict[str, Any] = {"source": "loop", "step": 0, "parents": {}}
+    metadata.update(extra)
+    return metadata  # type: ignore[return-value]
+
+
+def _config(
+    thread_id: str = "t1", ns: str = "", checkpoint_id: Optional[str] = None
+) -> RunnableConfig:
+    configurable: Dict[str, Any] = {"thread_id": thread_id, "checkpoint_ns": ns}
+    if checkpoint_id is not None:
+        configurable["checkpoint_id"] = checkpoint_id
+    return {"configurable": configurable}
+
+
+def _cp_path(thread_id: str, ns: str, checkpoint_id: str) -> Path:
+    return (
+        DEFAULT_COLLECTION,
+        _encode_doc_id(thread_id),
+        NAMESPACES_COLLECTION,
+        _encode_doc_id(ns),
+        CHECKPOINTS_COLLECTION,
+        _encode_doc_id(checkpoint_id),
+    )
+
+
+def _ids(tuples: Sequence[CheckpointTuple]) -> List[str]:
+    return [item.checkpoint["id"] for item in tuples]
+
+
+class _Api:
+    """Drives one saver through its sync methods or its async methods."""
+
+    def __init__(self, mode: str) -> None:
+        self.mode = mode
+        self.store = FakeFirestore()
+        if mode == "sync":
+            self.saver = FirestoreCheckpointSaver(
+                client=FakeClient(self.store)  # type: ignore[arg-type]
+            )
+        else:
+            self.saver = FirestoreCheckpointSaver(
+                async_client=FakeAsyncClient(self.store)  # type: ignore[arg-type]
+            )
+
+    def put(
+        self,
+        config: RunnableConfig,
+        checkpoint: Checkpoint,
+        metadata: Optional[CheckpointMetadata] = None,
+    ) -> RunnableConfig:
+        metadata = metadata if metadata is not None else _metadata()
+        versions = checkpoint["channel_versions"]
+        if self.mode == "sync":
+            return self.saver.put(config, checkpoint, metadata, versions)
+        return asyncio.run(self.saver.aput(config, checkpoint, metadata, versions))
+
+    def put_writes(
+        self,
+        config: RunnableConfig,
+        writes: Sequence[Tuple[str, Any]],
+        task_id: str,
+        task_path: str = "",
+    ) -> None:
+        if self.mode == "sync":
+            self.saver.put_writes(config, writes, task_id, task_path)
+        else:
+            asyncio.run(self.saver.aput_writes(config, writes, task_id, task_path))
+
+    def get_tuple(self, config: RunnableConfig) -> Optional[CheckpointTuple]:
+        if self.mode == "sync":
+            return self.saver.get_tuple(config)
+        return asyncio.run(self.saver.aget_tuple(config))
+
+    def must_get(self, config: RunnableConfig) -> CheckpointTuple:
+        found = self.get_tuple(config)
+        assert found is not None
+        return found
+
+    def list(
+        self, config: Optional[RunnableConfig], **kwargs: Any
+    ) -> List[CheckpointTuple]:
+        if self.mode == "sync":
+            return list(self.saver.list(config, **kwargs))
+
+        async def collect() -> List[CheckpointTuple]:
+            return [item async for item in self.saver.alist(config, **kwargs)]
+
+        return asyncio.run(collect())
+
+    def delete_thread(self, thread_id: Any) -> None:
+        if self.mode == "sync":
+            self.saver.delete_thread(thread_id)
+        else:
+            asyncio.run(self.saver.adelete_thread(thread_id))
+
+    def copy_thread(self, source: Any, target: Any) -> None:
+        if self.mode == "sync":
+            self.saver.copy_thread(source, target)
+        else:
+            asyncio.run(self.saver.acopy_thread(source, target))
+
+
+@pytest.fixture(params=["sync", "async"])
+def api(request: pytest.FixtureRequest) -> _Api:
+    return _Api(request.param)
+
+
+def _put_chain(api: _Api, thread_id: str, count: int) -> List[RunnableConfig]:
+    """Store `count` checkpoints, each the parent of the next."""
+    stored: List[RunnableConfig] = []
+    parent: Optional[str] = None
+    for i in range(count):
+        config = api.put(
+            _config(thread_id, "", parent),
+            _checkpoint(f"cp-{i:04d}", {"n": i}),
+            _metadata(step=i, source="input" if i % 2 == 0 else "loop"),
+        )
+        stored.append(config)
+        parent = config["configurable"]["checkpoint_id"]
+    return stored
 
 
 # ---------------------------------------------------------------------------
-# Official LangGraph checkpoint conformance suite (all 8 capabilities)
+# LangGraph's own checkpointer conformance suite
 # ---------------------------------------------------------------------------
 
-
-@checkpointer_test(name="FirestoreCheckpointSaver (native async)")
-async def _async_conformance_lifespan() -> AsyncIterator[FirestoreCheckpointSaver]:
-    client = _FakeAsyncClient()
-    yield FirestoreCheckpointSaver(async_client=client)  # type: ignore[arg-type]
-
-
-@checkpointer_test(name="FirestoreCheckpointSaver (sync via thread)")
-async def _sync_conformance_lifespan() -> AsyncIterator[FirestoreCheckpointSaver]:
-    client = _FakeSyncClient()
-    yield FirestoreCheckpointSaver(client=client)  # type: ignore[arg-type]
-
-
-_EXPECTED_CAPABILITIES = {
+_IMPLEMENTED = {
     "put",
     "put_writes",
     "get_tuple",
     "list",
     "delete_thread",
-    "delete_for_runs",
     "copy_thread",
-    "prune",
 }
+_NOT_IMPLEMENTED = {"prune", "delete_for_runs"}
+
+
+@checkpointer_test(name="FirestoreCheckpointSaver (async client)")
+async def _async_client_saver() -> AsyncIterator[FirestoreCheckpointSaver]:
+    yield FirestoreCheckpointSaver(
+        async_client=FakeAsyncClient()  # type: ignore[arg-type]
+    )
+
+
+@checkpointer_test(name="FirestoreCheckpointSaver (sync client in a thread)")
+async def _sync_client_saver() -> AsyncIterator[FirestoreCheckpointSaver]:
+    yield FirestoreCheckpointSaver(client=FakeClient())  # type: ignore[arg-type]
+
+
+async def _assert_conformance(factory: Any) -> None:
+    report = await validate(factory)
+    assert report.passed_all_base(), report.results
+    assert report.passed_all(), report.results
+    passed = {
+        name
+        for name, result in report.results.items()
+        if result.detected and result.passed
+    }
+    assert passed >= _IMPLEMENTED
+    for name in _NOT_IMPLEMENTED:
+        result = report.results.get(name)
+        assert result is None or not result.detected
 
 
 @pytest.mark.asyncio
-async def test_conformance_native_async() -> None:
-    report = await validate(_async_conformance_lifespan)
-    assert report.passed_all_base(), f"Base conformance failed: {report}"
-    assert report.passed_all(), f"Conformance failures: {report}"
-    passed_caps = {
-        cap for cap, res in report.results.items() if res.detected and res.passed
-    }
-    assert passed_caps >= _EXPECTED_CAPABILITIES
+async def test_conformance_async_client() -> None:
+    await _assert_conformance(_async_client_saver)
 
 
 @pytest.mark.asyncio
-async def test_conformance_sync_fallback() -> None:
-    report = await validate(_sync_conformance_lifespan)
-    assert report.passed_all_base(), f"Base conformance failed: {report}"
-    assert report.passed_all(), f"Conformance failures: {report}"
-    passed_caps = {
-        cap for cap, res in report.results.items() if res.detected and res.passed
+async def test_conformance_sync_client_in_thread() -> None:
+    await _assert_conformance(_sync_client_saver)
+
+
+# ---------------------------------------------------------------------------
+# Storage layout and round trips
+# ---------------------------------------------------------------------------
+
+
+def test_one_document_per_checkpoint_and_per_write(api: _Api) -> None:
+    stored = api.put(_config(), _checkpoint("cp-1", {"msg": "hello"}))
+    cp_path = _cp_path("t1", "", "cp-1")
+
+    # No thread or namespace documents: the checkpoint is the only document.
+    assert set(api.store.docs) == {cp_path}
+    assert api.store.rpcs == 1
+    assert dict(api.store.writes) == {CHECKPOINTS_COLLECTION: 1}
+    document = api.store.docs[cp_path]
+    assert document["thread_id"] == "t1"
+    assert document["checkpoint_ns"] == ""
+    assert document["checkpoint_id"] == "cp-1"
+    assert document["parent_checkpoint_id"] is None
+    assert document["chunk_count"] == 0
+    assert document["checkpoint_size"] == len(document["checkpoint_data"])
+
+    api.store.reset_counters()
+    api.put_writes(stored, [("msg", "pending")], "task-1")
+    write_path = (*cp_path, WRITES_COLLECTION, _encode_write_id("task-1", 0))
+    assert set(api.store.docs) == {cp_path, write_path}
+    assert api.store.rpcs == 1  # a single commit, with no read before it
+
+    api.store.reset_counters()
+    loaded = api.must_get(_config())
+    assert loaded.config == stored
+    assert loaded.checkpoint["channel_values"] == {"msg": "hello"}
+    assert loaded.pending_writes == [("task-1", "msg", "pending")]
+    assert loaded.parent_config is None
+    assert api.store.rpcs == 2
+    assert dict(api.store.reads) == {CHECKPOINTS_COLLECTION: 1, WRITES_COLLECTION: 1}
+
+    child = api.put(stored, _checkpoint("cp-2", {"msg": "again"}))
+    assert api.must_get(child).parent_config == stored
+    assert api.get_tuple(_config("t1", "", "cp-missing")) is None
+    assert api.get_tuple(_config("other-thread")) is None
+
+
+def test_large_values_are_split_across_documents(api: _Api) -> None:
+    big = b"x" * (5 * MAX_DOCUMENT_BYTES // 2)
+    stored = api.put(_config(), _checkpoint("cp-1", {"blob": big, "small": 1}))
+    document = api.store.docs[_cp_path("t1", "", "cp-1")]
+    assert document["chunk_count"] == 3
+    assert "checkpoint_data" not in document
+    assert api.store.commits == 1
+
+    api.put_writes(stored, [("blob", big), ("small", 2)], "task-1")
+    assert all(
+        document_size(path, data) <= MAX_DOCUMENT_BYTES
+        for path, data in api.store.docs.items()
+    )
+    for loaded in (
+        api.must_get(stored),
+        api.must_get(_config()),
+        api.list(_config())[0],
+    ):
+        assert loaded.checkpoint["channel_values"] == {"blob": big, "small": 1}
+        assert loaded.pending_writes == [
+            ("task-1", "blob", big),
+            ("task-1", "small", 2),
+        ]
+
+
+def test_checkpoint_larger_than_one_request(api: _Api) -> None:
+    big = b"x" * (MAX_REQUEST_BYTES + MAX_DOCUMENT_BYTES)
+    stored = api.put(_config(), _checkpoint("cp-1", {"blob": big}))
+    cp_path = _cp_path("t1", "", "cp-1")
+
+    # Several commits, and the checkpoint document is the last thing written.
+    assert api.store.commits >= 2
+    assert api.store.commit_log[-1][-1] == cp_path
+    assert all(cp_path not in commit for commit in api.store.commit_log[:-1])
+    assert api.must_get(stored).checkpoint["channel_values"]["blob"] == big
+
+
+def test_interrupted_put_leaves_no_visible_checkpoint(api: _Api) -> None:
+    big = b"x" * (MAX_REQUEST_BYTES + MAX_DOCUMENT_BYTES)
+    api.store.fail_commit_at = 2
+    with pytest.raises(RuntimeError, match="injected commit failure"):
+        api.put(_config(), _checkpoint("cp-1", {"blob": big}))
+
+    assert api.store.docs, "the first batch of chunks was stored"
+    assert api.get_tuple(_config()) is None
+    assert api.list(_config()) == []
+
+    # Deleting the thread also removes chunks that never got a checkpoint.
+    api.delete_thread("t1")
+    assert not api.store.docs
+
+
+def test_missing_chunk_is_an_error(api: _Api) -> None:
+    big = b"x" * (5 * MAX_DOCUMENT_BYTES // 2)
+    stored = api.put(_config(), _checkpoint("cp-1", {"blob": big}))
+    api.put_writes(stored, [("blob", big)], "task-1")
+    chunks: Path = (*_cp_path("t1", "", "cp-1"), CHUNKS_COLLECTION)
+
+    del api.store.docs[(*chunks, f"{_encode_write_id('task-1', 0)}_000001")]
+    with pytest.raises(RuntimeError, match="Pending write .* is incomplete"):
+        api.get_tuple(stored)
+
+    del api.store.docs[(*chunks, "cp_000001")]
+    with pytest.raises(RuntimeError, match="Checkpoint 'cp-1' is incomplete"):
+        api.get_tuple(stored)
+
+
+def test_metadata_that_cannot_fit_is_rejected(api: _Api) -> None:
+    with pytest.raises(ValueError, match="metadata"):
+        api.put(_config(), _checkpoint("cp-1"), _metadata(note="x" * 1_000_000))
+    assert not api.store.docs
+
+
+def test_thread_id_is_stored_as_a_string(api: _Api) -> None:
+    thread_id = uuid.uuid4()
+    config: RunnableConfig = {
+        "configurable": {"thread_id": thread_id, "checkpoint_ns": ""}
     }
-    assert passed_caps >= _EXPECTED_CAPABILITIES
+    stored = api.put(config, _checkpoint("cp-1", {"n": 1}))
+    api.put_writes(stored, [("n", 2)], "task-1")
+    assert stored["configurable"]["thread_id"] == str(thread_id)
+    assert api.must_get(config).pending_writes == [("task-1", "n", 2)]
+    assert _ids(api.list(config)) == ["cp-1"]
+
+    api.copy_thread(thread_id, "copy")
+    api.delete_thread(thread_id)
+    assert api.get_tuple(config) is None
+    assert api.get_tuple(_config("copy")) is not None
 
 
 # ---------------------------------------------------------------------------
-# Focused unit tests for edge cases, sync/async parity, and packaging
+# Pending writes
 # ---------------------------------------------------------------------------
 
 
-def test_encode_doc_id_edge_cases() -> None:
-    for raw in [
-        "",
-        ".",
-        "..",
-        "__reserved__",
-        "a/b/c",
-        "child:1",
-        "thread with spaces",
-    ]:
-        encoded = _encode_doc_id(raw)
-        assert encoded
-        assert "/" not in encoded
-        assert encoded not in (".", "..")
-        assert not (encoded.startswith("__") and encoded.endswith("__"))
-        assert len(encoded.encode("utf-8")) <= 1500
+def test_put_writes_keeps_the_first_value(api: _Api) -> None:
+    stored = api.put(_config(), _checkpoint("cp-1"))
+    api.store.reset_counters()
+    api.put_writes(stored, [], "task-1")
+    assert api.store.rpcs == 0
 
-    long_raw = "x" * 1200
-    long_encoded = _encode_doc_id(long_raw)
-    assert long_encoded.startswith("sha256_")
-    assert len(long_encoded) == len("sha256_") + 64
-    assert _encode_doc_id(long_raw) == long_encoded
-    assert _encode_doc_id(long_raw + "y") != long_encoded
+    api.put_writes(stored, [("a", 1), ("b", 2)], "task-1")
+    api.store.reset_counters()
+    api.put_writes(stored, [("a", 9), ("b", 8), ("c", 7)], "task-1")
+    # Rejected create, lookup of what is stored, then a commit of the new write.
+    assert api.store.rpcs == 3
+
+    api.put_writes(stored, [(ERROR, "first")], "task-1")
+    api.put_writes(stored, [(ERROR, "second")], "task-1")
+    writes = {
+        channel: value
+        for _, channel, value in api.must_get(stored).pending_writes or []
+    }
+    assert writes == {"a": 1, "b": 2, "c": 7, ERROR: "second"}
 
 
-def test_sync_edge_cases_and_blob_lifecycle() -> None:
-    store = _InMemoryFirestoreStore()
-    saver = FirestoreCheckpointSaver(client=_FakeSyncClient(store))  # type: ignore[arg-type]
+def test_put_writes_retry_with_large_values(api: _Api) -> None:
+    first = b"a" * (3 * MAX_DOCUMENT_BYTES // 2)
+    second = b"b" * (5 * MAX_DOCUMENT_BYTES // 2)
+    stored = api.put(_config(), _checkpoint("cp-1"))
 
-    # Special characters in thread_id and checkpoint_ns, plus empty channel blob
-    tid = "org/user/../__special__"
-    ns = "sub/graph:__ns__"
-    cfg1 = saver.put(
-        {"configurable": {"thread_id": tid, "checkpoint_ns": ns}},
-        _make_checkpoint("cp-001", {"a": "v1"}, {"a": 1, "empty_ch": 1}),
-        _make_metadata(step=0, run_id="run-1"),
-        {"a": 1, "empty_ch": 1},
+    api.put_writes(stored, [("blob", first)], "task-1")
+    api.put_writes(stored, [("blob", second)], "task-1")
+    assert api.must_get(stored).pending_writes == [("task-1", "blob", first)]
+
+    # Chunks left behind by a write that never completed do not block a retry.
+    write_path = (
+        *_cp_path("t1", "", "cp-1"),
+        WRITES_COLLECTION,
+        _encode_write_id("task-1", 0),
     )
-    tup1 = saver.get_tuple(cfg1)
-    assert tup1 is not None
-    assert tup1.checkpoint["channel_values"] == {"a": "v1"}
+    del api.store.docs[write_path]
+    api.put_writes(stored, [("blob", second)], "task-1")
+    assert api.must_get(stored).pending_writes == [("task-1", "blob", second)]
 
-    # Missing blob snapshot gracefully omitted
-    blob_path = (
-        DEFAULT_COLLECTION,
-        _encode_doc_id(tid),
-        "namespaces",
-        _encode_doc_id(ns),
-        "blobs",
-        _encode_blob_id("a", 1),
-    )
-    store.delete_doc(blob_path)
-    tup_missing_blob = saver.get_tuple(cfg1)
-    assert tup_missing_blob is not None
-    assert tup_missing_blob.checkpoint["channel_values"] == {}
 
-    # Second checkpoint updates 'a' to v2 and keeps a separate run_id
-    cfg2 = saver.put(
-        {
-            "configurable": {
-                "thread_id": tid,
-                "checkpoint_ns": ns,
-                "checkpoint_id": "cp-001",
-            }
-        },
-        _make_checkpoint("cp-002", {"a": "v2"}, {"a": 2}),
-        _make_metadata(step=1, run_id="run-2"),
-        {"a": 2},
-    )
+def test_pending_writes_are_ordered_by_task_path(api: _Api) -> None:
+    stored = api.put(_config(), _checkpoint("cp-1"))
+    api.put_writes(stored, [("ch", "b")], "task-0", "~pull, 02")
+    api.put_writes(stored, [("ch", "a1"), ("ch", "a2")], "task-9", "~pull, 01")
+    api.put_writes(stored, [("ch", "input")], "task-5")
+    values = [value for _, _, value in api.must_get(stored).pending_writes or []]
+    assert values == ["input", "a1", "a2", "b"]
 
-    # list() edge cases: limit=0, config=None, omitted checkpoint_ns, specific checkpoint_id + before
-    assert list(saver.list(None, limit=0)) == []
-    all_items = list(saver.list(None))
-    assert [t.checkpoint["id"] for t in all_items] == ["cp-002", "cp-001"]
 
-    by_thread_only = list(saver.list({"configurable": {"thread_id": tid}}))
-    assert len(by_thread_only) == 2
+# ---------------------------------------------------------------------------
+# Listing
+# ---------------------------------------------------------------------------
 
-    specific = list(saver.list(cfg1))
-    assert [t.checkpoint["id"] for t in specific] == ["cp-001"]
 
-    excluded_by_before = list(saver.list(cfg2, before=cfg2))
-    assert excluded_by_before == []
+def test_list_pages_limits_and_filters(api: _Api) -> None:
+    _put_chain(api, "t1", 45)
+    ids = [f"cp-{i:04d}" for i in range(45)]
 
-    # put_writes: empty writes noop, regular write is write-once, special write overwrites
-    saver.put_writes(cfg2, [], "task-1")
-    saver.put_writes(cfg2, [("ch", "first")], "task-1")
-    saver.put_writes(cfg2, [("ch", "second_ignored")], "task-1")
-    saver.put_writes(cfg2, [(ERROR, "err1")], "task-1")
-    saver.put_writes(cfg2, [(ERROR, "err2")], "task-1")
-    tup2 = saver.get_tuple(cfg2)
-    assert tup2 is not None and tup2.pending_writes is not None
-    by_ch = {ch: val for _, ch, val in tup2.pending_writes}
-    assert by_ch["ch"] == "first"
-    assert by_ch[ERROR] == "err2"
+    api.store.reset_counters()
+    assert _ids(api.list(_config())) == ids[::-1]
+    # Three pages of checkpoints, plus one read of pending writes for each.
+    assert api.store.rpcs == 3 + 45
 
-    # copy_thread: same thread is noop; copy when namespace metadata doc is absent
-    saver.copy_thread(tid, tid)
-    ns_doc_path = (
-        DEFAULT_COLLECTION,
-        _encode_doc_id(tid),
-        "namespaces",
-        _encode_doc_id(ns),
-    )
-    store.delete_doc(ns_doc_path)
-    saver.copy_thread(tid, "copied-thread")
-    copied = list(
-        saver.list(
-            {"configurable": {"thread_id": "copied-thread", "checkpoint_ns": ns}}
-        )
-    )
-    assert [t.checkpoint["id"] for t in copied] == ["cp-002", "cp-001"]
+    api.store.reset_counters()
+    assert _ids(api.list(_config(), limit=3)) == ["cp-0044", "cp-0043", "cp-0042"]
+    assert api.store.rpcs == 1 + 3
 
-    # prune: invalid strategy, single-checkpoint noop, keep_latest cleans stale blobs
-    with pytest.raises(ValueError, match="Unsupported prune strategy"):
-        saver.prune([tid], strategy="invalid")
+    before = _config("t1", "", "cp-0040")
+    assert _ids(api.list(_config(), before=before, limit=2)) == ["cp-0039", "cp-0038"]
+    assert _ids(api.list(_config(), before=before)) == ids[:40][::-1]
+    assert api.list(_config(), limit=0) == []
 
-    saver.put(
-        {"configurable": {"thread_id": "single-cp-thread", "checkpoint_ns": ""}},
-        _make_checkpoint("cp-only"),
-        _make_metadata(),
-        {},
-    )
-    saver.prune(["single-cp-thread"], strategy="keep_latest")
-    assert (
-        saver.get_tuple({"configurable": {"thread_id": "single-cp-thread"}}) is not None
-    )
+    api.store.reset_counters()
+    loops = api.list(_config(), filter={"source": "loop"})
+    assert _ids(loops) == [cp_id for cp_id in ids[::-1] if int(cp_id[3:]) % 2 == 1]
+    assert all(item.metadata["source"] == "loop" for item in loops)
+    # The scan reads metadata only; full checkpoints are fetched for matches.
+    assert api.store.projected_reads[CHECKPOINTS_COLLECTION] == 45
+    assert api.store.reads[CHECKPOINTS_COLLECTION] == len(loops) == 22
 
-    saver.prune(["copied-thread"], strategy="keep_latest")
-    copied_blobs_col = (
-        DEFAULT_COLLECTION,
-        _encode_doc_id("copied-thread"),
-        "namespaces",
-        _encode_doc_id(ns),
-        "blobs",
-    )
-    assert store.list_doc_ids(copied_blobs_col) == [_encode_blob_id("a", 2)]
+    api.store.reset_counters()
+    newest = api.list(_config(), filter={"source": "input", "step": 44}, limit=1)
+    assert _ids(newest) == ["cp-0044"]
+    assert api.store.reads[CHECKPOINTS_COLLECTION] == 1
+    assert api.list(_config(), filter={"source": "nope"}) == []
 
-    # delete_for_runs with > IN_FILTER_CHUNK_SIZE (30) run IDs
-    many_run_ids = [f"fake-run-{i}" for i in range(IN_FILTER_CHUNK_SIZE + 5)] + [
-        "run-1"
+
+def test_list_with_an_exact_checkpoint_id(api: _Api) -> None:
+    _put_chain(api, "t1", 12)
+    exact = _config("t1", "", "cp-0010")
+    assert _ids(api.list(exact)) == ["cp-0010"]
+    assert api.list(exact, before=exact) == []
+    assert api.list(exact, filter={"source": "loop"}) == []
+    assert _ids(api.list(exact, filter={"source": "input"})) == ["cp-0010"]
+    assert api.list(_config("t1", "", "cp-9999")) == []
+
+
+def test_list_across_namespaces_and_threads(api: _Api) -> None:
+    api.put(_config("t1", ""), _checkpoint("cp-a"))
+    api.put(_config("t1", "child:1"), _checkpoint("cp-b"))
+    api.put(_config("t2", ""), _checkpoint("cp-c"))
+
+    assert _ids(api.list(_config("t1", ""))) == ["cp-a"]
+    assert _ids(api.list(_config("t1", "child:1"))) == ["cp-b"]
+    assert sorted(_ids(api.list({"configurable": {"thread_id": "t1"}}))) == [
+        "cp-a",
+        "cp-b",
     ]
-    saver.delete_for_runs(many_run_ids)
-    remaining = list(
-        saver.list({"configurable": {"thread_id": tid, "checkpoint_ns": ns}})
-    )
-    assert [t.checkpoint["id"] for t in remaining] == ["cp-002"]
+    assert sorted(_ids(api.list(None))) == ["cp-a", "cp-b", "cp-c"]
+    assert len(api.list(None, limit=2)) == 2
 
 
-@pytest.mark.asyncio
-async def test_async_edge_cases_and_chunking() -> None:
-    store = _InMemoryFirestoreStore()
-    saver = FirestoreCheckpointSaver(async_client=_FakeAsyncClient(store))  # type: ignore[arg-type]
+def test_list_skips_a_checkpoint_deleted_during_the_scan(api: _Api) -> None:
+    api.put(_config(), _checkpoint("cp-1"), _metadata(source="loop"))
+    cp_path = _cp_path("t1", "", "cp-1")
 
-    # Empty channel blob + >500 batching on put & delete_thread
-    large_versions: ChannelVersions = {
-        f"ch_{i}": 1 for i in range(WRITE_BATCH_SIZE + 10)
-    }
-    large_values = {f"ch_{i}": i for i in range(WRITE_BATCH_SIZE + 9)}
-    # ch_{WRITE_BATCH_SIZE + 9} intentionally absent from channel_values -> "empty" blob
-    cfg = await saver.aput(
-        {"configurable": {"thread_id": "t-large", "checkpoint_ns": ""}},
-        _make_checkpoint("cp-1", large_values, large_versions),
-        _make_metadata(run_id="run-large"),
-        large_versions,
-    )
-    tup = await saver.aget_tuple(cfg)
-    assert tup is not None
-    assert len(tup.checkpoint["channel_values"]) == WRITE_BATCH_SIZE + 9
+    def delete_checkpoint() -> None:
+        del api.store.docs[cp_path]
 
-    # alist edge cases: limit=0, config=None, thread without ns, specific id + before, filter + limit
-    assert [t async for t in saver.alist(None, limit=0)] == []
-    all_items = [t async for t in saver.alist(None)]
-    assert len(all_items) == 1
-    assert (
-        len([t async for t in saver.alist({"configurable": {"thread_id": "t-large"}})])
-        == 1
-    )
-    assert [t async for t in saver.alist(cfg)] != []
-    assert [t async for t in saver.alist(cfg, before=cfg)] == []
+    api.store.after_query_hook = delete_checkpoint
+    assert api.list(_config(), filter={"source": "loop"}) == []
 
-    # aput_writes: empty writes, write-once vs special channel overwrite
-    await saver.aput_writes(cfg, [], "t1")
-    await saver.aput_writes(cfg, [("c", "v1")], "t1")
-    await saver.aput_writes(cfg, [("c", "v2_ignored")], "t1")
-    await saver.aput_writes(cfg, [(ERROR, "e1")], "t1")
-    await saver.aput_writes(cfg, [(ERROR, "e2")], "t1")
-    tup_w = await saver.aget_tuple(cfg)
-    assert tup_w is not None and tup_w.pending_writes is not None
-    assert {c: v for _, c, v in tup_w.pending_writes} == {"c": "v1", ERROR: "e2"}
 
-    # acopy_thread: same-thread noop + missing namespace doc snapshot
-    await saver.acopy_thread("t-large", "t-large")
-    store.delete_doc(
-        (
-            DEFAULT_COLLECTION,
-            _encode_doc_id("t-large"),
-            "namespaces",
-            _encode_doc_id(""),
+# ---------------------------------------------------------------------------
+# Thread operations
+# ---------------------------------------------------------------------------
+
+
+def test_delete_thread_removes_everything(api: _Api) -> None:
+    # More chunk data per checkpoint, and more inline checkpoint data per
+    # namespace, than fits in one list response.
+    big = b"x" * (5 * MAX_DOCUMENT_BYTES // 2)
+    stored = _config()
+    for ns in ("", "child:1"):
+        stored = api.put(_config("t1", ns), _checkpoint("cp-1", {"blob": big}))
+        api.put_writes(stored, [("blob", big), ("n", 1)], "task-1")
+    for i in range(6):
+        api.put(
+            _config("t1", ""), _checkpoint(f"cp-inline-{i}", {"blob": b"y" * 800_000})
         )
-    )
-    await saver.acopy_thread("t-large", "t-copy")
-    assert await saver.aget_tuple({"configurable": {"thread_id": "t-copy"}}) is not None
+    many = [(f"ch{i}", i) for i in range(WRITE_BATCH_SIZE + 100)]
+    api.put_writes(stored, many, "task-2")
+    kept = api.put(_config("t2"), _checkpoint("cp-1", {"n": 1}))
 
-    # aprune: invalid strategy + single-checkpoint noop + stale writes cleanup
-    with pytest.raises(ValueError, match="Unsupported prune strategy"):
-        await saver.aprune(["t-large"], strategy="bad")
-    await saver.aprune(["t-large"], strategy="keep_latest")
+    api.store.reset_counters()
+    api.delete_thread("t1")
+    assert api.store.commits >= 2
+    assert set(api.store.docs) == {_cp_path("t2", "", "cp-1")}
+    assert api.get_tuple(_config("t1")) is None
+    assert api.get_tuple(kept) is not None
 
-    cfg_p1 = await saver.aput(
-        {"configurable": {"thread_id": "t-prune-w", "checkpoint_ns": ""}},
-        _make_checkpoint("cp-1", {"k": "old"}, {"k": 1}),
-        _make_metadata(step=0),
-        {"k": 1},
-    )
-    await saver.aput_writes(cfg_p1, [("ch", "stale_write")], "task-stale")
-    await saver.aput(
-        {
-            "configurable": {
-                "thread_id": "t-prune-w",
-                "checkpoint_ns": "",
-                "checkpoint_id": "cp-1",
-            }
-        },
-        _make_checkpoint("cp-2", {"k": "new"}, {"k": 2}),
-        _make_metadata(step=1),
-        {"k": 2},
-    )
-    await saver.aprune(["t-prune-w"], strategy="keep_latest")
-    assert await saver.aget_tuple(cfg_p1) is None
-    assert (
-        await saver.aget_tuple({"configurable": {"thread_id": "t-prune-w"}}) is not None
-    )
-    await saver.adelete_thread("t-prune-w")
-
-    # adelete_for_runs with >30 run IDs
-    await saver.adelete_for_runs(
-        [f"missing-{i}" for i in range(IN_FILTER_CHUNK_SIZE + 2)] + ["run-large"]
-    )
-    assert await saver.aget_tuple({"configurable": {"thread_id": "t-large"}}) is None
-    assert await saver.aget_tuple({"configurable": {"thread_id": "t-copy"}}) is None
-
-    # Cleanup / large delete_thread batching (>500 docs)
-    await saver.aput(
-        {"configurable": {"thread_id": "t-del", "checkpoint_ns": ""}},
-        _make_checkpoint("cp-1", large_values, large_versions),
-        _make_metadata(),
-        large_versions,
-    )
-    await saver.adelete_thread("t-del")
-    assert await saver.aget_tuple({"configurable": {"thread_id": "t-del"}}) is None
+    api.store.reset_counters()
+    api.delete_thread("missing")
+    assert api.store.commits == 0
 
 
-@pytest.mark.asyncio
-async def test_sync_and_async_shared_backend_interop() -> None:
-    store = _InMemoryFirestoreStore()
+def test_copy_thread_copies_every_namespace(api: _Api) -> None:
+    big = b"x" * (3 * MAX_DOCUMENT_BYTES // 2)
+    chain = _put_chain(api, "src", LIST_PAGE_SIZE + 5)
+    api.put_writes(chain[-1], [("n", 99)], "task-2")
+    child = api.put(_config("src", "child:1"), _checkpoint("cp-big", {"blob": big}))
+    api.put_writes(child, [("blob", big), ("n", 1)], "task-1")
+    source_docs = dict(api.store.docs)
+
+    api.copy_thread("src", "dst")
+    for ns in ("", "child:1"):
+        source = api.list(_config("src", ns))
+        target = api.list(_config("dst", ns))
+        assert source
+        assert [(i.checkpoint, i.metadata, i.pending_writes) for i in source] == [
+            (i.checkpoint, i.metadata, i.pending_writes) for i in target
+        ]
+        for item in target:
+            assert item.config["configurable"]["thread_id"] == "dst"
+            if item.parent_config is not None:
+                assert item.parent_config["configurable"]["thread_id"] == "dst"
+    source_prefix = (DEFAULT_COLLECTION, _encode_doc_id("src"))
+    assert {
+        path: data for path, data in api.store.docs.items() if path[:2] == source_prefix
+    } == source_docs
+
+    api.store.reset_counters()
+    api.copy_thread("src", "src")
+    api.copy_thread("missing", "other")
+    assert api.store.commits == 0
+
+
+def test_prune_and_delete_for_runs_are_not_implemented() -> None:
+    saver = FirestoreCheckpointSaver(client=FakeClient())  # type: ignore[arg-type]
+    with pytest.raises(NotImplementedError):
+        saver.prune(["t1"])
+    with pytest.raises(NotImplementedError):
+        saver.delete_for_runs(["run-1"])
+
+
+# ---------------------------------------------------------------------------
+# Clients
+# ---------------------------------------------------------------------------
+
+
+def test_async_only_saver_rejects_sync_calls() -> None:
+    saver = FirestoreCheckpointSaver(
+        async_client=FakeAsyncClient()  # type: ignore[arg-type]
+    )
+    with pytest.raises(RuntimeError, match="Pass `client=`"):
+        saver.get_tuple(_config())
+    with pytest.raises(RuntimeError, match="Pass `client=`"):
+        saver.put(_config(), _checkpoint("cp-1"), _metadata(), {})
+
+
+def test_sync_only_saver_runs_async_calls_on_the_sync_client() -> None:
+    store = FakeFirestore()
+    saver = FirestoreCheckpointSaver(client=FakeClient(store))  # type: ignore[arg-type]
+    stored = asyncio.run(
+        saver.aput(_config(), _checkpoint("cp-1", {"n": 1}), _metadata(), {})
+    )
+    loaded = asyncio.run(saver.aget_tuple(stored))
+    assert loaded is not None
+    assert loaded.checkpoint["channel_values"] == {"n": 1}
+    with pytest.raises(RuntimeError, match="Pass `async_client=`"):
+        saver.async_client
+
+
+def test_both_clients_read_the_same_data() -> None:
+    store = FakeFirestore()
     saver = FirestoreCheckpointSaver(
         collection="CustomCheckpoints",
-        client=_FakeSyncClient(store),  # type: ignore[arg-type]
-        async_client=_FakeAsyncClient(store),  # type: ignore[arg-type]
+        client=FakeClient(store),  # type: ignore[arg-type]
+        async_client=FakeAsyncClient(store),  # type: ignore[arg-type]
     )
-    tid = str(uuid4())
-    cfg = saver.put(
-        {"configurable": {"thread_id": tid, "checkpoint_ns": ""}},
-        _make_checkpoint("cp-1", {"msg": "hello"}, {"msg": 1}),
-        _make_metadata(step=1),
-        {"msg": 1},
+    stored = saver.put(
+        _config(), _checkpoint("cp-1", {"msg": "hello"}), _metadata(), {}
     )
-    tup = await saver.aget_tuple(cfg)
-    assert tup is not None
-    assert tup.checkpoint["channel_values"] == {"msg": "hello"}
+    loaded = asyncio.run(saver.aget_tuple(stored))
+    assert loaded is not None
+    assert loaded.checkpoint["channel_values"] == {"msg": "hello"}
+    assert all(path[0] == "CustomCheckpoints" for path in store.docs)
     assert saver.client._client_info.user_agent == USER_AGENT
     assert saver.async_client._client_info.user_agent == USER_AGENT
 
 
-def test_get_next_version() -> None:
-    saver = FirestoreCheckpointSaver(client=_FakeSyncClient())  # type: ignore[arg-type]
-    v1 = saver.get_next_version(None, None)
-    assert v1.startswith(f"{1:032}.")
-    v2 = saver.get_next_version(v1, None)
-    assert v2.startswith(f"{2:032}.")
-    v_int = saver.get_next_version(5, None)  # type: ignore[arg-type]
-    assert v_int.startswith(f"{6:032}.")
-
-
-def test_user_agent_helpers_and_lazy_client_properties() -> None:
-    c1 = _FakeSyncClient(user_agent="")
-    client_with_user_agent("ua-a", c1)  # type: ignore[arg-type]
-    assert c1._client_info.user_agent == "ua-a"
-    client_with_user_agent("ua-b", c1)  # type: ignore[arg-type]
-    assert c1._client_info.user_agent == "ua-b ua-a"
-    client_with_user_agent("ua-b", c1)  # type: ignore[arg-type]
-    assert c1._client_info.user_agent == "ua-b ua-a"
-
-    ac1 = _FakeAsyncClient(user_agent="")
-    async_client_with_user_agent("ua-a", ac1)  # type: ignore[arg-type]
-    assert ac1._client_info.user_agent == "ua-a"
-    async_client_with_user_agent("ua-b", ac1)  # type: ignore[arg-type]
-    assert ac1._client_info.user_agent == "ua-b ua-a"
-    async_client_with_user_agent("ua-b", ac1)  # type: ignore[arg-type]
-    assert ac1._client_info.user_agent == "ua-b ua-a"
-
+def test_default_clients_are_created_on_first_use() -> None:
     with (
         patch(
             "langchain_google_firestore.common.firestore.Client",
-            return_value=_FakeSyncClient(),
-        ) as mock_sync,
+            return_value=FakeClient(),
+        ) as sync_factory,
         patch(
             "langchain_google_firestore.common.firestore.AsyncClient",
-            return_value=_FakeAsyncClient(),
-        ) as mock_async,
+            return_value=FakeAsyncClient(),
+        ) as async_factory,
     ):
         saver = FirestoreCheckpointSaver()
-        assert saver._client is None
-        assert saver._async_client is None
-        _ = saver.client
-        _ = saver.async_client
-        mock_sync.assert_called_once()
-        mock_async.assert_called_once()
+        sync_factory.assert_not_called()
+        async_factory.assert_not_called()
+        assert saver.client is saver.client
+        assert saver.async_client is saver.async_client
+        sync_factory.assert_called_once()
+        async_factory.assert_called_once()
         assert saver.client._client_info.user_agent == USER_AGENT
         assert saver.async_client._client_info.user_agent == USER_AGENT
 
 
-def test_package_lazy_import_and_missing_extra() -> None:
-    assert (
-        getattr(langchain_google_firestore, "FirestoreCheckpointSaver")
-        is FirestoreCheckpointSaver
-    )
-    with pytest.raises(AttributeError):
-        getattr(langchain_google_firestore, "NonExistentSymbol")
+def test_user_agent_helpers() -> None:
+    sync_client = FakeClient(user_agent="")
+    client_with_user_agent("ua-a", sync_client)  # type: ignore[arg-type]
+    assert sync_client._client_info.user_agent == "ua-a"
+    client_with_user_agent("ua-b", sync_client)  # type: ignore[arg-type]
+    client_with_user_agent("ua-b", sync_client)  # type: ignore[arg-type]
+    assert sync_client._client_info.user_agent == "ua-b ua-a"
 
-    saved_mod = sys.modules.pop("langchain_google_firestore.langgraph_checkpoint", None)
-    try:
-        with patch.dict(
-            sys.modules, {"langchain_google_firestore.langgraph_checkpoint": None}
+    async_client = FakeAsyncClient(user_agent="")
+    async_client_with_user_agent("ua-a", async_client)  # type: ignore[arg-type]
+    assert async_client._client_info.user_agent == "ua-a"
+    async_client_with_user_agent("ua-b", async_client)  # type: ignore[arg-type]
+    async_client_with_user_agent("ua-b", async_client)  # type: ignore[arg-type]
+    assert async_client._client_info.user_agent == "ua-b ua-a"
+
+
+# ---------------------------------------------------------------------------
+# Small pieces
+# ---------------------------------------------------------------------------
+
+
+def test_get_next_version() -> None:
+    saver = FirestoreCheckpointSaver(client=FakeClient())  # type: ignore[arg-type]
+    first = saver.get_next_version(None, None)
+    assert first.startswith(f"{1:032}.")
+    assert saver.get_next_version(first, None).startswith(f"{2:032}.")
+    assert saver.get_next_version(5, None).startswith(  # type: ignore[arg-type]
+        f"{6:032}."
+    )
+
+
+def test_encode_doc_id_edge_cases() -> None:
+    raw_ids = ["", ".", "..", "__reserved__", "a/b/c", "child:1", "with spaces"]
+    encoded_ids = [_encode_doc_id(raw) for raw in raw_ids]
+    assert len(set(encoded_ids)) == len(raw_ids)
+    for encoded in encoded_ids:
+        assert encoded
+        assert "/" not in encoded
+        assert encoded not in (".", "..")
+        assert not (encoded.startswith("__") and encoded.endswith("__"))
+
+    long_id = "x" * 1200
+    hashed = _encode_doc_id(long_id)
+    assert hashed.startswith("sha256_") and len(hashed) == len("sha256_") + 64
+    assert _encode_doc_id(long_id) == hashed
+    assert _encode_doc_id(long_id + "y") != hashed
+
+
+def test_fake_enforces_firestore_size_limits() -> None:
+    client = FakeClient()
+    target = client.collection("c").document("d")
+
+    batch = client.batch()
+    batch.set(target, {"data": b"x" * MAX_DOCUMENT_BYTES})
+    with pytest.raises(InvalidArgument, match="byte limit"):
+        batch.commit()
+
+    batch = client.batch()
+    for i in range(11):
+        batch.set(client.collection("c").document(f"d{i}"), {"data": b"x" * 1_000_000})
+    with pytest.raises(InvalidArgument, match="Request is"):
+        batch.commit()
+    assert not client.store.docs
+
+    # Listing a collection returns document contents, up to 4 MiB per response.
+    for i in range(5):
+        batch = client.batch()
+        batch.set(client.collection("c").document(f"d{i}"), {"data": b"x" * 900_000})
+        batch.commit()
+    with pytest.raises(ResourceExhausted, match="larger than max"):
+        list(client.collection("c").list_documents())
+    assert len(list(client.collection("c").select(["__name__"]).stream())) == 5
+
+
+# ---------------------------------------------------------------------------
+# Package exports
+# ---------------------------------------------------------------------------
+
+
+def test_checkpointer_is_importable_from_the_package() -> None:
+    assert (
+        langchain_google_firestore.FirestoreCheckpointSaver is FirestoreCheckpointSaver
+    )
+    assert "FirestoreCheckpointSaver" not in langchain_google_firestore.__all__
+    with pytest.raises(AttributeError):
+        langchain_google_firestore.NoSuchName  # type: ignore[attr-defined]
+
+
+def test_package_still_works_without_the_langgraph_extra() -> None:
+    module = "langchain_google_firestore.langgraph_checkpoint"
+    with patch.dict(sys.modules, {module: None}):
+        namespace: Dict[str, Any] = {}
+        exec("from langchain_google_firestore import *", namespace)
+        assert "FirestoreVectorStore" in namespace
+        assert "FirestoreCheckpointSaver" not in namespace
+        with pytest.raises(
+            ImportError, match=r"langchain-google-firestore\[langgraph\]"
         ):
-            with pytest.raises(
-                ImportError, match="langchain-google-firestore\\[langgraph\\]"
-            ):
-                langchain_google_firestore.__getattr__("FirestoreCheckpointSaver")
-    finally:
-        if saved_mod is not None:
-            sys.modules["langchain_google_firestore.langgraph_checkpoint"] = saved_mod
+            langchain_google_firestore.__getattr__("FirestoreCheckpointSaver")

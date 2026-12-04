@@ -138,8 +138,11 @@ Install the optional ``langgraph`` extra to persist LangGraph thread state in Fi
     checkpointer = FirestoreCheckpointSaver(collection="LangGraphCheckpoints")
     # graph = builder.compile(checkpointer=checkpointer)
 
-See the `LangGraph Checkpointer Data Model`_ guide for how threads, namespaces,
-checkpoints, blobs, and pending writes map to Firestore resources.
+Pass ``client=`` (a ``firestore.Client``) and/or ``async_client=`` (a
+``firestore.AsyncClient``) to choose the project and database.
+
+See the `LangGraph Checkpointer Data Model`_ guide for the documents it writes,
+the Firestore calls behind each method, and what is not implemented.
 
 .. _`LangGraph Checkpointer Data Model`: https://github.com/googleapis/langchain-google-firestore-python/blob/main/docs/langgraph_checkpoint_data_model.md
 

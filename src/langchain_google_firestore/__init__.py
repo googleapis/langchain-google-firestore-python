@@ -20,11 +20,15 @@ from .vectorstores import FirestoreVectorStore
 from .version import __version__
 
 if TYPE_CHECKING:
-    from .langgraph_checkpoint import FirestoreCheckpointSaver
+    from .langgraph_checkpoint import (
+        FirestoreCheckpointSaver as FirestoreCheckpointSaver,
+    )
 
+# `FirestoreCheckpointSaver` needs the optional `langgraph` extra, so it is
+# loaded on first access and left out of `__all__`: a star import must keep
+# working for installations without the extra.
 __all__ = [
     "FirestoreChatMessageHistory",
-    "FirestoreCheckpointSaver",
     "FirestoreLoader",
     "FirestoreSaver",
     "FirestoreVectorStore",
