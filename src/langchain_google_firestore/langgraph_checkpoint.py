@@ -33,7 +33,7 @@ from typing import (
 )
 from urllib.parse import quote
 
-from google.api_core.exceptions import AlreadyExists
+from google.api_core.exceptions import AlreadyExists, ResourceExhausted
 from google.cloud import firestore  # type: ignore
 from google.cloud.firestore_v1.base_query import FieldFilter  # type: ignore
 from langchain_core.runnables import RunnableConfig
@@ -90,6 +90,13 @@ _DELTA_COUNTERS_KEY = "counters_since_delta_snapshot"
 # The type of a full DeltaChannel value. Releases of langgraph-checkpoint that
 # predate DeltaChannel do not have it.
 _DeltaSnapshot: Any = getattr(serde_types, "_DeltaSnapshot", None)
+
+# The errors that mean a `create` found its document already stored. Firestore
+# answers ALREADY_EXISTS. Against a real database the call has also been seen
+# to end as RESOURCE_EXHAUSTED while its status details still said
+# ALREADY_EXISTS; google-api-core then raises ValueError, because the two
+# codes disagree.
+_CREATE_REJECTED = (AlreadyExists, ResourceExhausted, ValueError)
 
 # (kind, document reference, document data); kind is "set", "create", "update"
 # or "delete".
@@ -980,7 +987,7 @@ class FirestoreCheckpointSaver(BaseCheckpointSaver[str]):
                 writer.add(kind, write_ref, document)
             writer.flush()
             return
-        except AlreadyExists:
+        except _CREATE_REJECTED:
             pass
 
         # Some of these writes were stored before. Keep those and store the rest.
@@ -1413,7 +1420,7 @@ class FirestoreCheckpointSaver(BaseCheckpointSaver[str]):
                 await writer.add(kind, write_ref, document)
             await writer.flush()
             return
-        except AlreadyExists:
+        except _CREATE_REJECTED:
             pass
 
         once_refs = [ref for write_once, ref, _, _ in entries if write_once]

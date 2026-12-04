@@ -133,6 +133,10 @@ class FakeFirestore:
         self._clock = datetime.now(timezone.utc)
         self.commit_log: List[List[Path]] = []
         self.fail_commit_at: Optional[int] = None
+        # How a failed precondition reaches the caller: None for Firestore's
+        # own error, or "status_mismatch" or "resource_exhausted" for the
+        # other ways it can surface; see `_precondition_error`.
+        self.precondition_error_shape: Optional[str] = None
         self.after_query_hook: Optional[Callable[[], None]] = None
         # (collection ID, filtered fields) of every collection group query.
         self.group_queries: List[Tuple[str, Tuple[str, ...]]] = []
@@ -244,6 +248,23 @@ class FakeFirestore:
 
     # -- writes ------------------------------------------------------------
 
+    def _precondition_error(self, error: Exception) -> Exception:
+        """The exception a client gets for a failed precondition.
+
+        Against a real database, the gRPC call for a rejected write has been
+        seen to end as RESOURCE_EXHAUSTED while its status details carried
+        Firestore's code. google-api-core raises ValueError for that mismatch.
+        """
+        if self.precondition_error_shape == "status_mismatch":
+            code = "ALREADY_EXISTS" if isinstance(error, AlreadyExists) else "NOT_FOUND"
+            return ValueError(
+                f"Code in Status proto (StatusCode.{code}) doesn't match status "
+                "code (StatusCode.RESOURCE_EXHAUSTED)"
+            )
+        if self.precondition_error_shape == "resource_exhausted":
+            return ResourceExhausted(str(error))
+        return error
+
     def commit(self, ops: Sequence[_BatchOp]) -> None:
         self.rpcs += 1
         self.commits += 1
@@ -258,7 +279,9 @@ class FakeFirestore:
             _check_storable(data)
             if kind == "update":
                 if path not in self.docs:
-                    raise NotFound(f"No document to update: {'/'.join(path)}")
+                    raise self._precondition_error(
+                        NotFound(f"No document to update: {'/'.join(path)}")
+                    )
                 data = {**self.docs[path], **data}
             size = document_size(path, data)
             if size > MAX_DOCUMENT_BYTES:
@@ -269,7 +292,9 @@ class FakeFirestore:
             request_bytes += size
             if kind == "create":
                 if path in self.docs or path in created:
-                    raise AlreadyExists(f"Document already exists: {'/'.join(path)}")
+                    raise self._precondition_error(
+                        AlreadyExists(f"Document already exists: {'/'.join(path)}")
+                    )
                 created.add(path)
         if request_bytes > MAX_REQUEST_BYTES:
             raise InvalidArgument(

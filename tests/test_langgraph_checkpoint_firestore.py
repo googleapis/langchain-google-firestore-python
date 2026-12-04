@@ -166,6 +166,10 @@ def test_put_writes_keeps_the_first_value(collection: str) -> None:
 
     saver.put_writes(stored, [("a", 1), ("b", 2)], "task-1")
     saver.put_writes(stored, [("a", 9), ("b", 8), ("c", 7)], "task-1")
+    # A database does not report every rejected create the same way, so the
+    # retry is repeated to meet the different ways.
+    for attempt in range(10):
+        saver.put_writes(stored, [("a", attempt), ("b", 8), ("c", 6)], "task-1")
     saver.put_writes(stored, [(ERROR, "first")], "task-1")
     saver.put_writes(stored, [(ERROR, "second")], "task-1")
 

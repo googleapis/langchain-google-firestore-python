@@ -459,6 +459,27 @@ def test_put_writes_keeps_the_first_value(api: _Api) -> None:
     assert writes == {"a": 1, "b": 2, "c": 7, ERROR: "second"}
 
 
+@pytest.mark.parametrize("shape", ["status_mismatch", "resource_exhausted"])
+def test_put_writes_keeps_the_first_value_however_the_rejection_surfaces(
+    api: _Api, shape: str
+) -> None:
+    big = b"a" * (3 * MAX_DOCUMENT_BYTES // 2)
+    stored = api.put(_config(), _checkpoint("cp-1"))
+    api.put_writes(stored, [("a", 1), ("blob", big)], "task-1")
+
+    # A real database does not always report a rejected create as
+    # AlreadyExists.
+    api.store.precondition_error_shape = shape
+    api.put_writes(stored, [("a", 9), ("blob", b"other"), ("c", 7)], "task-1")
+    api.put_writes(stored, [("a", 9), ("blob", b"other"), ("c", 8)], "task-1")
+
+    assert api.must_get(stored).pending_writes == [
+        ("task-1", "a", 1),
+        ("task-1", "blob", big),
+        ("task-1", "c", 7),
+    ]
+
+
 def test_put_writes_retry_with_large_values(api: _Api) -> None:
     first = b"a" * (3 * MAX_DOCUMENT_BYTES // 2)
     second = b"b" * (5 * MAX_DOCUMENT_BYTES // 2)
