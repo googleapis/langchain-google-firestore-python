@@ -33,3 +33,18 @@ def client_with_user_agent(
     elif user_agent not in client_agent:
         client._client_info.user_agent = " ".join([user_agent, client_agent])
     return client
+
+
+def async_client_with_user_agent(
+    user_agent: str, client: Optional[firestore.AsyncClient] = None
+) -> firestore.AsyncClient:
+    client_info = DEFAULT_CLIENT_INFO
+    client_info.user_agent = user_agent
+    if not client:
+        client = firestore.AsyncClient(client_info=client_info)
+    client_agent = client._client_info.user_agent
+    if not client_agent:
+        client._client_info.user_agent = user_agent
+    elif user_agent not in client_agent:
+        client._client_info.user_agent = " ".join([user_agent, client_agent])
+    return client
