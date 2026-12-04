@@ -146,6 +146,37 @@ the Firestore calls behind each method, and what is not implemented.
 
 .. _`LangGraph Checkpointer Data Model`: https://github.com/googleapis/langchain-google-firestore-python/blob/main/docs/langgraph_checkpoint_data_model.md
 
+LangGraph Store Usage
+~~~~~~~~~~~~~~~~~~~~~
+
+The same ``langgraph`` extra provides ``FirestoreStore``, a LangGraph store for
+memory that is shared across threads. Items are plain Firestore documents.
+
+.. code-block:: python
+
+    from langchain_google_firestore import FirestoreStore
+
+    store = FirestoreStore(collection="LangGraphStore")
+    store.put(("memories", "user-1"), "food", {"text": "likes pizza"})
+    item = store.get(("memories", "user-1"), "food")
+    # graph = builder.compile(checkpointer=checkpointer, store=store)
+
+Pass ``index=`` to search by meaning. Firestore then needs a vector index on the
+``LangGraphStoreVectors`` collection.
+
+.. code-block:: python
+
+    store = FirestoreStore(
+        index={"dims": 768, "embed": embeddings, "fields": ["text"]},
+        ttl={"default_ttl": 60 * 24 * 30, "omit_expired": True},
+    )
+    store.search(("memories", "user-1"), query="what does the user eat?")
+
+See the `LangGraph Store Data Model`_ guide for the documents it writes, the
+index and TTL policy to create, and how it differs from other stores.
+
+.. _`LangGraph Store Data Model`: https://github.com/googleapis/langchain-google-firestore-python/blob/main/docs/langgraph_store_data_model.md
+
 Contributions
 ~~~~~~~~~~~~~
 

@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import importlib
 from typing import TYPE_CHECKING, Any
 
 from .chat_message_history import FirestoreChatMessageHistory
@@ -23,10 +24,11 @@ if TYPE_CHECKING:
     from .langgraph_checkpoint import (
         FirestoreCheckpointSaver as FirestoreCheckpointSaver,
     )
+    from .langgraph_store import FirestoreStore as FirestoreStore
 
-# `FirestoreCheckpointSaver` needs the optional `langgraph` extra, so it is
-# loaded on first access and left out of `__all__`: a star import must keep
-# working for installations without the extra.
+# `FirestoreCheckpointSaver` and `FirestoreStore` need the optional `langgraph`
+# extra, so they are loaded on first access and left out of `__all__`: a star
+# import must keep working for installations without the extra.
 __all__ = [
     "FirestoreChatMessageHistory",
     "FirestoreLoader",
@@ -36,14 +38,21 @@ __all__ = [
 ]
 
 
+# The module of each class that is loaded on first access.
+_LANGGRAPH_EXPORTS = {
+    "FirestoreCheckpointSaver": "langgraph_checkpoint",
+    "FirestoreStore": "langgraph_store",
+}
+
+
 def __getattr__(name: str) -> Any:
-    if name == "FirestoreCheckpointSaver":
-        try:
-            from .langgraph_checkpoint import FirestoreCheckpointSaver
-        except ImportError as exc:
-            raise ImportError(
-                "FirestoreCheckpointSaver requires the `langgraph` extra. "
-                "Install it with: `pip install langchain-google-firestore[langgraph]`"
-            ) from exc
-        return FirestoreCheckpointSaver
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module = _LANGGRAPH_EXPORTS.get(name)
+    if module is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    try:
+        return getattr(importlib.import_module(f".{module}", __name__), name)
+    except ImportError as exc:
+        raise ImportError(
+            f"{name} requires the `langgraph` extra. "
+            "Install it with: `pip install langchain-google-firestore[langgraph]`"
+        ) from exc

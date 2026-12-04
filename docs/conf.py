@@ -114,8 +114,9 @@ exclude_patterns = [
     "samples/AUTHORING_GUIDE.md",
     "samples/CONTRIBUTING.md",
     "samples/snippets/README.rst",
-    # Read on GitHub and linked from the README; it uses Markdown tables.
+    # Read on GitHub and linked from the README; they use Markdown tables.
     "langgraph_checkpoint_data_model.md",
+    "langgraph_store_data_model.md",
 ]
 
 # The reST default role (used for this markup: `text`) to use for all

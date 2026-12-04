@@ -15,16 +15,20 @@
 """In-memory stand-in for the parts of Firestore the checkpointer uses.
 
 It keeps documents in a dict keyed by path, enforces the document and request
-size limits, and counts what the code under test asks for, so tests can assert
-on the number of round trips and documents touched. It is not a substitute for
-running against Firestore: it has no indexes, no contention and no latency.
+size limits and the rules for field values, and counts what the code under
+test asks for, so tests can assert on the number of round trips and documents
+touched. It is not a substitute for running against Firestore: it has no
+indexes, no contention and no latency.
 """
 
 from __future__ import annotations
 
 import collections
 import copy
+import math
+import re
 from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Sequence
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -35,12 +39,15 @@ from google.api_core.exceptions import (
     ResourceExhausted,
 )
 from google.cloud import firestore  # type: ignore
+from google.cloud.firestore_v1.vector import Vector  # type: ignore
 
 MAX_DOCUMENT_BYTES = 1_048_576
 MAX_REQUEST_BYTES = 10 * 1_048_576
 # Listing documents through the Python client against the Firestore emulator
 # returns their contents, and fails once one response passes 4 MiB.
 MAX_LIST_RESPONSE_BYTES = 4 * 1_048_576
+# A nearest-neighbour query returns at most this many documents.
+MAX_NEAREST_NEIGHBORS = 1000
 
 Path = Tuple[str, ...]
 # (kind, path, data); kind is "set", "create", "update" or "delete".
@@ -52,8 +59,10 @@ MAX_IN_VALUES = 30
 def _value_size(value: Any) -> int:
     if value is None or isinstance(value, bool):
         return 1
-    if isinstance(value, (int, float)):
+    if isinstance(value, (int, float, datetime)) or value is firestore.SERVER_TIMESTAMP:
         return 8
+    if isinstance(value, Vector):
+        return 8 * len(value)
     if isinstance(value, str):
         return len(value.encode("utf-8")) + 1
     if isinstance(value, bytes):
@@ -74,16 +83,61 @@ def document_size(path: Path, data: Dict[str, Any]) -> int:
     return name + _value_size(data) + 32
 
 
+_RESERVED_FIELD_NAME = re.compile(r"__.*__")
+
+
+def _check_storable(value: Any, in_array: bool = False) -> None:
+    """Reject the values that Firestore and its Python client reject."""
+    if isinstance(value, bool) or value is None:
+        return
+    if isinstance(value, int) and not -(2**63) <= value < 2**63:
+        raise ValueError(f"Value out of range: {value}")
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if not isinstance(key, str) or not key:
+                raise ValueError("One or more components is not a string or is empty.")
+            if _RESERVED_FIELD_NAME.fullmatch(key):
+                raise InvalidArgument(f"field name '{key}' is reserved.")
+            _check_storable(item)
+    elif isinstance(value, (list, tuple)):
+        if in_array:
+            raise InvalidArgument("Property value contains an invalid nested entity.")
+        for item in value:
+            _check_storable(item, in_array=True)
+
+
+def _resolved(data: Dict[str, Any], now: datetime) -> Dict[str, Any]:
+    """A copy of written fields with server timestamps filled in.
+
+    A server timestamp has millisecond precision, so it is a little earlier
+    than the microsecond-precise time recorded for the commit itself.
+    """
+    request_time = now.replace(microsecond=now.microsecond // 1000 * 1000)
+    return {
+        key: (
+            request_time
+            if value is firestore.SERVER_TIMESTAMP
+            else copy.deepcopy(value)
+        )
+        for key, value in data.items()
+    }
+
+
 class FakeFirestore:
     """The shared document store behind the fake sync and async clients."""
 
     def __init__(self) -> None:
         self.docs: Dict[Path, Dict[str, Any]] = {}
+        # (create time, update time) of every document.
+        self.times: Dict[Path, Tuple[datetime, datetime]] = {}
+        self._clock = datetime.now(timezone.utc)
         self.commit_log: List[List[Path]] = []
         self.fail_commit_at: Optional[int] = None
         self.after_query_hook: Optional[Callable[[], None]] = None
         # (collection ID, filtered fields) of every collection group query.
         self.group_queries: List[Tuple[str, Tuple[str, ...]]] = []
+        # How many neighbours each nearest-neighbour query asked for.
+        self.nearest_limits: List[int] = []
         self.reset_counters()
 
     def reset_counters(self) -> None:
@@ -93,6 +147,13 @@ class FakeFirestore:
         self.projected_reads: collections.Counter = collections.Counter()
         self.writes: collections.Counter = collections.Counter()
         self.deletes: collections.Counter = collections.Counter()
+
+    def now(self) -> datetime:
+        """The server clock: commits are more than a millisecond apart."""
+        self._clock = max(
+            datetime.now(timezone.utc), self._clock + timedelta(microseconds=1001)
+        )
+        return self._clock
 
     # -- reads -------------------------------------------------------------
 
@@ -130,6 +191,7 @@ class FakeFirestore:
         limit: Optional[int],
         projection: Optional[List[str]],
         group: bool = False,
+        offset: int = 0,
     ) -> List[Tuple[Path, Dict[str, Any]]]:
         """Run a query on one collection, or on every collection with its ID."""
         self.rpcs += 1
@@ -152,7 +214,7 @@ class FakeFirestore:
                 if group
                 else len(path) == depth + 1 and path[:depth] == col_path
             )
-            and _matches(data, filters)
+            and _matches(path, data, filters)
         ]
         if order_by is None:
             rows.sort(key=lambda row: row[0])
@@ -162,6 +224,7 @@ class FakeFirestore:
                 key=lambda row: str(row[1].get(field, "")),
                 reverse=direction == firestore.Query.DESCENDING,
             )
+        rows = rows[offset:]
         if limit is not None:
             rows = rows[:limit]
 
@@ -192,6 +255,7 @@ class FakeFirestore:
         for kind, path, data in ops:
             if data is None:
                 continue
+            _check_storable(data)
             if kind == "update":
                 if path not in self.docs:
                     raise NotFound(f"No document to update: {'/'.join(path)}")
@@ -213,48 +277,79 @@ class FakeFirestore:
                 f"{MAX_REQUEST_BYTES} byte limit."
             )
 
+        now = self.now()
         for kind, path, data in ops:
             if data is None:
                 self.deletes[path[-2]] += 1
                 self.docs.pop(path, None)
-            elif kind == "update":
-                self.writes[path[-2]] += 1
-                self.docs[path].update(copy.deepcopy(data))
+                self.times.pop(path, None)
+                continue
+            self.writes[path[-2]] += 1
+            if kind == "update":
+                self.docs[path].update(_resolved(data, now))
             else:
-                self.writes[path[-2]] += 1
-                self.docs[path] = copy.deepcopy(data)
+                self.docs[path] = _resolved(data, now)
+            self.times[path] = (self.times.get(path, (now, now))[0], now)
         self.commit_log.append([path for _, path, _ in ops])
 
 
-def _matches(data: Dict[str, Any], filters: Sequence[Any]) -> bool:
+def _matches(path: Path, data: Dict[str, Any], filters: Sequence[Any]) -> bool:
     for flt in filters:
-        value = data.get(flt.field_path)
+        value: Any
+        if flt.field_path == "__name__":
+            # Document names compare by path; the filter value is a reference.
+            value, wanted = path, flt.value._path
+        else:
+            value, wanted = data.get(flt.field_path), flt.value
         if flt.op_string == "<":
-            if value is None or not value < flt.value:
+            if value is None or not value < wanted:
+                return False
+        elif flt.op_string == "<=":
+            if value is None or not value <= wanted:
                 return False
         elif flt.op_string == ">":
-            if value is None or not value > flt.value:
+            if value is None or not value > wanted:
+                return False
+        elif flt.op_string == ">=":
+            if value is None or not value >= wanted:
                 return False
         elif flt.op_string == "==":
-            if value != flt.value:
+            if value != wanted:
                 return False
         elif flt.op_string == "in":
-            if value is None or value not in flt.value:
+            if value is None or value not in wanted:
                 return False
         else:
             raise NotImplementedError(f"Unsupported filter operator: {flt.op_string}")
     return True
 
 
+def _cosine_distance(left: Sequence[float], right: Sequence[float]) -> float:
+    norms = math.sqrt(sum(x * x for x in left)) * math.sqrt(sum(y * y for y in right))
+    if not norms:
+        return 1.0
+    return 1.0 - sum(x * y for x, y in zip(left, right)) / norms
+
+
 class FakeSnapshot:
-    def __init__(self, reference: Any, data: Optional[Dict[str, Any]]) -> None:
+    def __init__(
+        self,
+        reference: Any,
+        data: Optional[Dict[str, Any]],
+        times: Tuple[Optional[datetime], Optional[datetime]] = (None, None),
+    ) -> None:
         self.reference = reference
         self.id: str = reference.id
         self.exists = data is not None
+        self.create_time, self.update_time = times if self.exists else (None, None)
         self._data = data
 
     def to_dict(self) -> Optional[Dict[str, Any]]:
         return copy.deepcopy(self._data) if self._data is not None else None
+
+
+def _snapshot(ref: Any, data: Optional[Dict[str, Any]]) -> FakeSnapshot:
+    return FakeSnapshot(ref, data, ref._store.times.get(ref._path, (None, None)))
 
 
 class _QueryState:
@@ -269,6 +364,7 @@ class _QueryState:
         limit_count: Optional[int] = None,
         projection: Optional[List[str]] = None,
         group: bool = False,
+        offset_count: int = 0,
     ) -> None:
         self._store = store
         self._col_path = col_path
@@ -277,6 +373,7 @@ class _QueryState:
         self._limit = limit_count
         self._projection = projection
         self._group = group
+        self._offset = offset_count
 
     def _derive(self, **changes: Any) -> Any:
         state: Dict[str, Any] = {
@@ -285,6 +382,7 @@ class _QueryState:
             "limit_count": self._limit,
             "projection": self._projection,
             "group": self._group,
+            "offset_count": self._offset,
         }
         state.update(changes)
         return self._query_class()(self._store, self._col_path, **state)
@@ -301,6 +399,9 @@ class _QueryState:
     def limit(self, count: int) -> Any:
         return self._derive(limit_count=count)
 
+    def offset(self, count: int) -> Any:
+        return self._derive(offset_count=count)
+
     def select(self, field_paths: Iterable[str]) -> Any:
         return self._derive(projection=list(field_paths))
 
@@ -312,7 +413,35 @@ class _QueryState:
             self._limit,
             self._projection,
             self._group,
+            self._offset,
         )
+
+    def _nearest_rows(
+        self,
+        vector_field: str,
+        query_vector: Sequence[float],
+        limit: int,
+        distance_result_field: Optional[str],
+    ) -> List[Tuple[Path, Dict[str, Any]]]:
+        """The documents this query matches, nearest to a vector first."""
+        if not 0 < limit <= MAX_NEAREST_NEIGHBORS:
+            raise InvalidArgument(
+                f"A nearest-neighbour query returns 1 to {MAX_NEAREST_NEIGHBORS} "
+                f"documents, got limit={limit}."
+            )
+        self._store.nearest_limits.append(limit)
+        scored = []
+        for path, data in self._rows():
+            vector = data.get(vector_field)
+            if isinstance(vector, Vector) and len(vector) == len(query_vector):
+                scored.append((_cosine_distance(vector, query_vector), path, data))
+        scored.sort(key=lambda row: (row[0], row[1]))
+        rows = []
+        for distance, path, data in scored[:limit]:
+            if distance_result_field is not None:
+                data = {**data, distance_result_field: distance}
+            rows.append((path, data))
+        return rows
 
 
 # -- synchronous facade ----------------------------------------------------
@@ -324,7 +453,32 @@ class FakeQuery(_QueryState):
 
     def stream(self) -> Iterator[FakeSnapshot]:
         for path, data in self._rows():
-            yield FakeSnapshot(FakeDocumentRef(self._store, path), data)
+            yield _snapshot(FakeDocumentRef(self._store, path), data)
+
+    def find_nearest(
+        self,
+        vector_field: str,
+        query_vector: Sequence[float],
+        limit: int,
+        distance_measure: Any,
+        *,
+        distance_result_field: Optional[str] = None,
+    ) -> FakeVectorQuery:
+        assert distance_measure.name == "COSINE", "the fake only knows cosine"
+        rows = lambda: self._nearest_rows(  # noqa: E731
+            vector_field, list(query_vector), limit, distance_result_field
+        )
+        return FakeVectorQuery(self._store, rows)
+
+
+class FakeVectorQuery:
+    def __init__(self, store: FakeFirestore, rows: Callable[[], List[Any]]) -> None:
+        self._store = store
+        self._rows = rows
+
+    def stream(self) -> Iterator[FakeSnapshot]:
+        for path, data in self._rows():
+            yield _snapshot(FakeDocumentRef(self._store, path), data)
 
 
 class FakeCollectionRef(FakeQuery):
@@ -352,7 +506,7 @@ class FakeDocumentRef:
 
     def get(self) -> FakeSnapshot:
         self._store.rpcs += 1
-        return FakeSnapshot(self, self._store.get(self._path))
+        return _snapshot(self, self._store.get(self._path))
 
 
 class FakeBatch:
@@ -396,7 +550,7 @@ class FakeClient:
     def get_all(self, refs: Iterable[FakeDocumentRef]) -> Iterator[FakeSnapshot]:
         self.store.rpcs += 1
         for ref in refs:
-            yield FakeSnapshot(ref, self.store.get(ref._path))
+            yield _snapshot(ref, self.store.get(ref._path))
 
 
 # -- asynchronous facade ---------------------------------------------------
@@ -408,7 +562,32 @@ class FakeAsyncQuery(_QueryState):
 
     async def stream(self) -> AsyncIterator[FakeSnapshot]:
         for path, data in self._rows():
-            yield FakeSnapshot(FakeAsyncDocumentRef(self._store, path), data)
+            yield _snapshot(FakeAsyncDocumentRef(self._store, path), data)
+
+    def find_nearest(
+        self,
+        vector_field: str,
+        query_vector: Sequence[float],
+        limit: int,
+        distance_measure: Any,
+        *,
+        distance_result_field: Optional[str] = None,
+    ) -> FakeAsyncVectorQuery:
+        assert distance_measure.name == "COSINE", "the fake only knows cosine"
+        rows = lambda: self._nearest_rows(  # noqa: E731
+            vector_field, list(query_vector), limit, distance_result_field
+        )
+        return FakeAsyncVectorQuery(self._store, rows)
+
+
+class FakeAsyncVectorQuery:
+    def __init__(self, store: FakeFirestore, rows: Callable[[], List[Any]]) -> None:
+        self._store = store
+        self._rows = rows
+
+    async def stream(self) -> AsyncIterator[FakeSnapshot]:
+        for path, data in self._rows():
+            yield _snapshot(FakeAsyncDocumentRef(self._store, path), data)
 
 
 class FakeAsyncCollectionRef(FakeAsyncQuery):
@@ -436,7 +615,7 @@ class FakeAsyncDocumentRef:
 
     async def get(self) -> FakeSnapshot:
         self._store.rpcs += 1
-        return FakeSnapshot(self, self._store.get(self._path))
+        return _snapshot(self, self._store.get(self._path))
 
 
 class FakeAsyncBatch(FakeBatch):
@@ -465,4 +644,4 @@ class FakeAsyncClient:
     ) -> AsyncIterator[FakeSnapshot]:
         self.store.rpcs += 1
         for ref in refs:
-            yield FakeSnapshot(ref, self.store.get(ref._path))
+            yield _snapshot(ref, self.store.get(ref._path))
