@@ -12,11 +12,21 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from typing import TYPE_CHECKING, Any
+
 from .chat_message_history import FirestoreChatMessageHistory
 from .document_loader import FirestoreLoader, FirestoreSaver
 from .vectorstores import FirestoreVectorStore
 from .version import __version__
 
+if TYPE_CHECKING:
+    from .langgraph_checkpoint import (
+        FirestoreCheckpointSaver as FirestoreCheckpointSaver,
+    )
+
+# `FirestoreCheckpointSaver` needs the optional `langgraph` extra, so it is
+# loaded on first access and left out of `__all__`: a star import must keep
+# working for installations without the extra.
 __all__ = [
     "FirestoreChatMessageHistory",
     "FirestoreLoader",
@@ -24,3 +34,16 @@ __all__ = [
     "FirestoreVectorStore",
     "__version__",
 ]
+
+
+def __getattr__(name: str) -> Any:
+    if name == "FirestoreCheckpointSaver":
+        try:
+            from .langgraph_checkpoint import FirestoreCheckpointSaver
+        except ImportError as exc:
+            raise ImportError(
+                "FirestoreCheckpointSaver requires the `langgraph` extra. "
+                "Install it with: `pip install langchain-google-firestore[langgraph]`"
+            ) from exc
+        return FirestoreCheckpointSaver
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

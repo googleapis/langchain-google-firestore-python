@@ -1,4 +1,4 @@
-langchain-core==1.2.6
+langchain-core==1.7.7
 langchain-community==0.4.1
 google-cloud-firestore==2.21.0
 google-cloud-storage==3.2.0
