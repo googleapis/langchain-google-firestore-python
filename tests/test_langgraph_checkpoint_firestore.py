@@ -17,6 +17,7 @@
 These tests use the real Firestore client, either against a database (with
 application default credentials) or against the emulator (with
 FIRESTORE_EMULATOR_HOST set). They are skipped when neither is available.
+LANGCHAIN_FIRESTORE_TEST_DATABASE selects a database other than the default one.
 
 Against a Standard edition database, the tests that delete runs need the
 collection group index that `FirestoreCheckpointSaver.delete_for_runs`
@@ -25,15 +26,12 @@ describes. The emulator needs no index.
 
 from __future__ import annotations
 
-import os
 import uuid
 from collections.abc import AsyncIterator, Iterator
 from typing import Annotated, Any, Dict, Optional, TypedDict
 
-import google.auth
 import pytest
-from google.auth.exceptions import DefaultCredentialsError
-from google.cloud import firestore  # type: ignore
+from firestore_backend import async_client, backend_available, sync_client
 from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.base import Checkpoint, CheckpointMetadata
 from langgraph.checkpoint.conformance import (  # type: ignore[import-untyped]
@@ -49,19 +47,8 @@ from langchain_google_firestore import FirestoreCheckpointSaver
 _MIB = 1_048_576
 
 
-def _backend_available() -> bool:
-    """Whether there is an emulator, or credentials that name a project."""
-    if os.environ.get("FIRESTORE_EMULATOR_HOST"):
-        return True
-    try:
-        _, project = google.auth.default()
-    except DefaultCredentialsError:
-        return False
-    return bool(project)
-
-
 pytestmark = pytest.mark.skipif(
-    not _backend_available(),
+    not backend_available(),
     reason="needs Firestore credentials or FIRESTORE_EMULATOR_HOST",
 )
 
@@ -109,7 +96,7 @@ def _config(
 def collection() -> Iterator[str]:
     name = f"LangGraphCheckpointsTest-{uuid.uuid4().hex}"
     yield name
-    client = firestore.Client()
+    client = sync_client()
     client.recursive_delete(client.collection(name))
 
 
@@ -138,7 +125,7 @@ async def _assert_conformance(factory: Any) -> None:
 async def test_conformance_with_sync_client(collection: str) -> None:
     @checkpointer_test(name="FirestoreCheckpointSaver on Firestore (sync client)")
     async def factory() -> AsyncIterator[FirestoreCheckpointSaver]:
-        yield FirestoreCheckpointSaver(collection=collection, client=firestore.Client())
+        yield FirestoreCheckpointSaver(collection=collection, client=sync_client())
 
     await _assert_conformance(factory)
 
@@ -148,14 +135,14 @@ async def test_conformance_with_async_client(collection: str) -> None:
     @checkpointer_test(name="FirestoreCheckpointSaver on Firestore (async client)")
     async def factory() -> AsyncIterator[FirestoreCheckpointSaver]:
         yield FirestoreCheckpointSaver(
-            collection=collection, async_client=firestore.AsyncClient()
+            collection=collection, async_client=async_client()
         )
 
     await _assert_conformance(factory)
 
 
 def test_values_over_one_mebibyte_round_trip(collection: str) -> None:
-    saver = FirestoreCheckpointSaver(collection=collection, client=firestore.Client())
+    saver = FirestoreCheckpointSaver(collection=collection, client=sync_client())
     big = b"x" * (5 * _MIB // 2)
     thread_id = uuid.uuid4().hex
     stored = saver.put(
@@ -174,7 +161,7 @@ def test_values_over_one_mebibyte_round_trip(collection: str) -> None:
 
 
 def test_put_writes_keeps_the_first_value(collection: str) -> None:
-    saver = FirestoreCheckpointSaver(collection=collection, client=firestore.Client())
+    saver = FirestoreCheckpointSaver(collection=collection, client=sync_client())
     stored = saver.put(_config(uuid.uuid4().hex), _checkpoint("cp-1"), _metadata(), {})
 
     saver.put_writes(stored, [("a", 1), ("b", 2)], "task-1")
@@ -190,9 +177,7 @@ def test_put_writes_keeps_the_first_value(collection: str) -> None:
 
 @pytest.mark.asyncio
 async def test_async_client_large_values_and_write_retries(collection: str) -> None:
-    saver = FirestoreCheckpointSaver(
-        collection=collection, async_client=firestore.AsyncClient()
-    )
+    saver = FirestoreCheckpointSaver(collection=collection, async_client=async_client())
     big = b"x" * (5 * _MIB // 2)
     thread_id = uuid.uuid4().hex
     stored = await saver.aput(
@@ -211,7 +196,7 @@ async def test_async_client_large_values_and_write_retries(collection: str) -> N
 
 
 def test_threads_and_namespaces_need_no_documents(collection: str) -> None:
-    client = firestore.Client()
+    client = sync_client()
     saver = FirestoreCheckpointSaver(collection=collection, client=client)
     thread_id = uuid.uuid4().hex
     saver.put(_config(thread_id, ""), _checkpoint("cp-a"), _metadata(), {})
@@ -244,7 +229,7 @@ def test_graph_interrupt_and_resume(collection: str) -> None:
     builder.add_node("ask", ask)
     builder.add_edge(START, "ask")
     builder.add_edge("ask", END)
-    saver = FirestoreCheckpointSaver(collection=collection, client=firestore.Client())
+    saver = FirestoreCheckpointSaver(collection=collection, client=sync_client())
     graph: Any = builder.compile(checkpointer=saver)
     config: RunnableConfig = {"configurable": {"thread_id": uuid.uuid4().hex}}
 
@@ -259,7 +244,7 @@ def test_graph_interrupt_and_resume(collection: str) -> None:
 def test_delete_for_runs_and_prune_stay_inside_their_collection(
     collection: str,
 ) -> None:
-    client = firestore.Client()
+    client = sync_client()
     saver = FirestoreCheckpointSaver(collection=collection, client=client)
     # A second saver in the same database, with the same thread and run IDs.
     nested = FirestoreCheckpointSaver(
@@ -310,7 +295,7 @@ def test_prune_keeps_a_subgraph_call_that_waits_for_input(collection: str) -> No
     parent.add_node("child", child.compile())
     parent.add_edge(START, "child")
     parent.add_edge("child", END)
-    saver = FirestoreCheckpointSaver(collection=collection, client=firestore.Client())
+    saver = FirestoreCheckpointSaver(collection=collection, client=sync_client())
     graph: Any = parent.compile(checkpointer=saver)
     thread_id = uuid.uuid4().hex
     config: RunnableConfig = {"configurable": {"thread_id": thread_id}}
