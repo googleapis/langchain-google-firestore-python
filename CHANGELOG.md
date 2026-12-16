@@ -1,6 +1,23 @@
 # Changelog
 
 
+## [1.0.0](https://github.com/googleapis/langchain-google-firestore-python/compare/v0.5.0...v1.0.0) (2026-12-16)
+
+
+### ⚠ BREAKING CHANGES
+
+* **deps:** Update to langchain-core 1.0, drop python 3.9 support. Fixes #151. ([#158](https://github.com/googleapis/langchain-google-firestore-python/issues/158))
+
+### Features
+
+* Add a LangGraph checkpointer backed by Firestore ([#204](https://github.com/googleapis/langchain-google-firestore-python/issues/204)) ([e695e64](https://github.com/googleapis/langchain-google-firestore-python/commit/e695e64dda223ad3908b7021195e8bec13471c17))
+* Add a LangGraph store backed by Firestore ([#205](https://github.com/googleapis/langchain-google-firestore-python/issues/205)) ([e6fa677](https://github.com/googleapis/langchain-google-firestore-python/commit/e6fa677dc92d0ac957d113ce8ed32e40451fb5bd))
+
+
+### Miscellaneous Chores
+
+* **deps:** Update to langchain-core 1.0, drop python 3.9 support. Fixes [#151](https://github.com/googleapis/langchain-google-firestore-python/issues/151). ([#158](https://github.com/googleapis/langchain-google-firestore-python/issues/158)) ([4fb019d](https://github.com/googleapis/langchain-google-firestore-python/commit/4fb019d9b21da8606d3c040c1fefd0260ec9f903))
+
 ## [0.6.0](https://github.com/googleapis/langchain-google-firestore-python/compare/v0.5.0...v0.6.0) (2025-01-02)
 
 * Remove support for Python 3.9 ([#151](https://github.com/googleapis/langchain-google-firestore-python/issues/151))
