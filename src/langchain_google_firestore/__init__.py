@@ -24,10 +24,11 @@ if TYPE_CHECKING:
     from .langgraph_checkpoint import (
         FirestoreCheckpointSaver as FirestoreCheckpointSaver,
     )
+    from .langgraph_store import FirestoreStore as FirestoreStore
 
-# `FirestoreCheckpointSaver` needs the optional `langgraph` extra, so it is
-# loaded on first access and left out of `__all__`: a star import must keep
-# working for installations without the extra.
+# `FirestoreCheckpointSaver` and `FirestoreStore` need the optional `langgraph`
+# extra, so they are loaded on first access and left out of `__all__`: a star
+# import must keep working for installations without the extra.
 __all__ = [
     "FirestoreChatMessageHistory",
     "FirestoreLoader",
@@ -38,7 +39,10 @@ __all__ = [
 
 
 # The module of each class that is loaded on first access.
-_LANGGRAPH_EXPORTS = {"FirestoreCheckpointSaver": "langgraph_checkpoint"}
+_LANGGRAPH_EXPORTS = {
+    "FirestoreCheckpointSaver": "langgraph_checkpoint",
+    "FirestoreStore": "langgraph_store",
+}
 
 
 def __getattr__(name: str) -> Any:
