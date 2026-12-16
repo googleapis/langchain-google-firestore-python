@@ -64,6 +64,11 @@ Use `gcloud builds triggers import --source=trigger.yaml` to create triggers via
 #### Project Setup
 
 1. Create an Firestore cluster, instance, and database
+1. Create the index that the `delete_for_runs` tests of the LangGraph
+   checkpointer query with: a single-field index on `run_id` for the
+   `langgraph_checkpoints` collection group, with collection group scope. The
+   [data model guide](docs/langgraph_checkpoint_data_model.md#indexes) has
+   the definition.
 1. Setup Cloud Build triggers (above)
 
 #### Run tests with Cloud Build

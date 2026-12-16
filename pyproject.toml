@@ -11,7 +11,7 @@ authors = [
 dependencies = [
     "langchain-core>=1.0.0, <2.0.0",
     "langchain-community>=0.3.29, <1.0.0",
-    "google-cloud-firestore>=2.16.0, <3.0.0",
+    "google-cloud-firestore>=2.34.3, <3.0.0",
     "google-cloud-storage>=3.2.0, <3.3.0",
     "more_itertools>=11.0.1, <11.1.0",
     "requests>=2.33.0, <2.33.1"
@@ -36,9 +36,15 @@ Repository = "https://github.com/googleapis/langchain-google-firestore-python.gi
 Changelog = "https://github.com/googleapis/langchain-google-firestore-python/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
+langgraph = [
+    "langgraph-checkpoint>=4.0.0, <5.0.0"
+]
 test = [
     "black[jupyter]==26.3.1",
     "isort==8.0.0",
+    "langgraph==1.2.24",
+    "langgraph-checkpoint==4.3.2",
+    "langgraph-checkpoint-conformance==0.0.2",
     "mypy==2.3.1",
     "pytest-asyncio==1.1.0",
     "pytest==8.4.1",
@@ -68,3 +74,8 @@ exclude = [
 module = "google.cloud.*"
 ignore_missing_imports = true
 
+# google-cloud-firestore now ships type hints for this module. The code here
+# was written while mypy saw it as untyped, and does not pass against them yet.
+[[tool.mypy.overrides]]
+module = "google.cloud.firestore"
+follow_imports = "skip"
