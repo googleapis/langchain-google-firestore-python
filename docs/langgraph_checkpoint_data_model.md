@@ -188,6 +188,9 @@ with that one field.
 not: it reads which checkpoints come after the ones it deletes, and does not
 see one that is stored after that. Such a checkpoint can be left with a
 deleted parent, or without the checkpoints it rebuilds a `DeltaChannel` from.
+`delete_thread` should also not run while a graph writes to the thread: if a
+checkpoint spans several commits (over about 8 MB), `delete_thread` can remove
+earlier chunks before the final batch writes the checkpoint document.
 
 ## Indexes
 

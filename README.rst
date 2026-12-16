@@ -44,7 +44,7 @@ With `virtualenv`_, it’s possible to install this library without needing syst
 Supported Python Versions
 ^^^^^^^^^^^^^^^^^^^^^^^^^
 
-Python >= 3.9
+Python >= 3.10
 
 Mac/Linux
 ^^^^^^^^^
@@ -125,27 +125,49 @@ See the full `Chat Message History`_ tutorial.
 LangGraph Checkpointer Usage
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Install the optional ``langgraph`` extra to persist LangGraph thread state in Firestore:
+Install the optional ``langgraph`` extra to persist LangGraph thread state in
+Firestore. The extra installs ``langgraph-checkpoint``; install ``langgraph``
+alongside it when compiling a graph:
 
 .. code-block:: console
 
-   pip install "langchain-google-firestore[langgraph]"
+   pip install langgraph "langchain-google-firestore[langgraph]"
 
 .. code-block:: python
 
+    from operator import add
+    from typing import Annotated, TypedDict
+
+    from langgraph.graph import END, START, StateGraph
+
     from langchain_google_firestore import FirestoreCheckpointSaver
 
-    checkpointer = FirestoreCheckpointSaver(collection="LangGraphCheckpoints")
-    # graph = builder.compile(checkpointer=checkpointer)
+    class State(TypedDict):
+        messages: Annotated[list[str], add]
+
+    def echo(state: State) -> dict[str, list[str]]:
+        return {"messages": [f"echo: {state['messages'][-1]}"]}
+
+    builder = StateGraph(State)
+    builder.add_node("echo", echo)
+    builder.add_edge(START, "echo")
+    builder.add_edge("echo", END)
+
+    with FirestoreCheckpointSaver(collection="LangGraphCheckpoints") as checkpointer:
+        graph = builder.compile(checkpointer=checkpointer)
+        config = {"configurable": {"thread_id": "thread-1"}}
+        print(graph.invoke({"messages": ["hi"]}, config))
 
 Pass ``client=`` (a ``firestore.Client``) and/or ``async_client=`` (a
 ``firestore.AsyncClient``) to choose the project and database. Without them the
 checkpointer creates default clients on first use, and ``close()`` /
 ``aclose()``, or a ``with`` / ``async with`` block, close those again.
 
-See the `LangGraph Checkpointer Data Model`_ guide for the documents it writes,
-the Firestore calls behind each method, and what is not implemented.
+See the full `LangGraph Checkpointer`_ tutorial and the
+`LangGraph Checkpointer Data Model`_ guide for the documents it writes, the
+Firestore calls behind each method, and what is not implemented.
 
+.. _`LangGraph Checkpointer`: https://github.com/googleapis/langchain-google-firestore-python/blob/main/docs/langgraph_checkpoint.ipynb
 .. _`LangGraph Checkpointer Data Model`: https://github.com/googleapis/langchain-google-firestore-python/blob/main/docs/langgraph_checkpoint_data_model.md
 
 LangGraph Store Usage
@@ -177,9 +199,11 @@ Pass ``index=`` to search by meaning. Firestore then needs a vector index on the
 Like the checkpointer, a store that creates its own clients closes them with
 ``close()`` / ``aclose()``, or at the end of a ``with`` / ``async with`` block.
 
-See the `LangGraph Store Data Model`_ guide for the documents it writes, the
-index and TTL policy to create, and how it differs from other stores.
+See the full `LangGraph Store`_ tutorial and the
+`LangGraph Store Data Model`_ guide for the documents it writes, the index and
+TTL policy to create, and how it differs from other stores.
 
+.. _`LangGraph Store`: https://github.com/googleapis/langchain-google-firestore-python/blob/main/docs/langgraph_store.ipynb
 .. _`LangGraph Store Data Model`: https://github.com/googleapis/langchain-google-firestore-python/blob/main/docs/langgraph_store_data_model.md
 
 Contributions
