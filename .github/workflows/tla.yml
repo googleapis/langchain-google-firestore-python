@@ -1,0 +1,73 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: TLA+
+on:
+  pull_request:
+    paths:
+      - "src/langchain_google_firestore/langgraph_*.py"
+      - "specs/**"
+      - "tests/fake_firestore.py"
+      - "tests/letter_embeddings.py"
+      - ".github/workflows/tla.yml"
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  tla:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    concurrency:
+      group: ${{ github.workflow }}-${{ github.ref }}
+      cancel-in-progress: true
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Java
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Setup Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.11"
+
+      - name: Download TLC
+        env:
+          TLC_URL: https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
+          TLC_SHA256: b6cd3c359d6b9f5ee8af6699fb8e0e87606cbbff644954fbe79fd8f4b68da6f7
+        run: |
+          curl --fail --location --silent --show-error --proto =https --tlsv1.2 \
+            -o /tmp/tla2tools.jar "$TLC_URL"
+          printf '%s  /tmp/tla2tools.jar\n' "$TLC_SHA256" | sha256sum -c -
+
+      - name: Run TLC model checks
+        run: python specs/run_tlc.py --jar /tmp/tla2tools.jar
+
+      - name: Install package for trace validation
+        run: |
+          pip install -r requirements.txt
+          pip install -e ".[langgraph]"
+
+      - name: Run TLC trace validation
+        run: python specs/validate_traces.py --jar /tmp/tla2tools.jar
